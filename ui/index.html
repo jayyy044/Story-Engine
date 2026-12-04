@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>story</title>
+<style>
+  :root {
+    --card: #767676;      /* 18% grey card: neutral so photo colours read true */
+    --deep: #5c5c5c;
+    --ink: #ffffff;
+    --bad: #2a2a2a;
+    --bad-ink: #ffd5cc;
+    --focus: #ffe066;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--card); color: var(--ink);
+    font: 16px/1.45 "Avenir Next", Avenir, system-ui, sans-serif;
+  }
+  form {
+    display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+    padding: 14px 20px; background: var(--deep);
+  }
+  input[type=text] {
+    flex: 1 1 380px; min-width: 0; height: 38px; padding: 0 12px;
+    border: 0; border-radius: 8px; font: inherit; color: #1f1f1f; background: #fff;
+  }
+  button {
+    height: 38px; padding: 0 18px; border-radius: 19px; font: inherit; font-weight: 600;
+    cursor: pointer; border: 1.5px solid var(--ink); background: transparent; color: var(--ink);
+  }
+  button[type=submit] { background: var(--ink); color: #1f1f1f; }
+  button:disabled { opacity: .6; cursor: progress; }
+  :focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+  main { padding: 20px; max-width: 1400px; }
+  #status { min-height: 1.45em; margin: 0 0 12px; }
+  pre { white-space: pre-wrap; margin: 0 0 12px; font-size: 13px;
+        background: var(--bad); color: var(--bad-ink); padding: 10px 12px; border-radius: 8px; }
+  #slides { display: flex; gap: 16px; overflow-x: auto; padding: 8px 0 16px; }
+  #slides figure { margin: 0; flex: none; }
+  #slides img { display: block; width: 270px; aspect-ratio: 9 / 16; border-radius: 10px; background: var(--deep); }
+  #slides figcaption { font-size: 14px; margin-top: 6px; }
+  #contact img { max-width: 100%; border-radius: 6px; }
+</style>
+</head>
+<body>
+<form id="run">
+  <input id="folder" type="text" placeholder="/Users/you/Downloads/Twin-Peaks" autocomplete="off" spellcheck="false" aria-label="Photo folder">
+  <button type="button" id="pick">Choose folder</button>
+  <button type="submit" id="go">Make stories</button>
+</form>
+<main>
+  <p id="status" role="status">Choose a folder of photos from one event, then make stories from it.</p>
+  <div id="log"></div>
+  <div id="slides"></div>
+  <div id="contact"></div>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const el = (tag, props = {}, ...kids) => {
+  const n = Object.assign(document.createElement(tag), props);
+  n.append(...kids);
+  return n;
+};
+$("folder").value = localStorage.getItem("folder") || "";
+
+async function post(path, body) {
+  const res = await fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.message || `Request failed (${res.status}).`);
+  return data;
+}
+
+function showResults(folder, data) {
+  const failed = data.code !== 0;
+  const text = (data.stdout + "\n" + data.stderr).trim();
+  $("log").replaceChildren(...(failed && text ? [el("pre", {}, text)] : []));
+  const v = Date.now();
+  const src = (name) => `/api/output?folder=${encodeURIComponent(folder)}&name=${encodeURIComponent(name)}&v=${v}`;
+  const slides = data.outputs.filter((o) => /^slide_\d+\.jpg$/.test(o.name));
+  $("slides").replaceChildren(...slides.map((o, i) =>
+    el("figure", {}, el("img", { src: src(o.name), alt: `Slide ${i + 1}` }), el("figcaption", {}, `Slide ${i + 1}`))));
+  const contact = data.outputs.find((o) => o.name === "contact.jpg");
+  $("contact").replaceChildren(...(contact ? [el("img", { src: src("contact.jpg"), alt: "All slides and their alternative layouts" })] : []));
+  const s = data.stats;
+  const cost = s ? ` Took ${(s.wall_ms / 1000).toFixed(2)} s, peak memory ${(s.maxrss / 1048576).toFixed(1)} MB.` : "";
+  $("status").textContent = failed ? `The engine stopped (exit code ${data.code}). Details below.`
+    : (slides.length ? `Made ${slides.length} slide${slides.length === 1 ? "" : "s"}.` : "Finished, but no slides were made.") + cost;
+}
+
+$("pick").addEventListener("click", async () => {
+  try {
+    const r = await post("/api/pick-folder", {});
+    if (r.path) $("folder").value = r.path;
+  } catch (e) { $("status").textContent = e.message; }
+});
+
+$("run").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const folder = $("folder").value.trim();
+  localStorage.setItem("folder", folder);
+  $("go").disabled = true;
+  $("go").textContent = "Making stories…";
+  $("status").textContent = "Running the engine on this folder.";
+  $("log").replaceChildren();
+  try {
+    showResults(folder, await post("/api/run", { folder }));
+  } catch (e) {
+    $("status").textContent = e.message;
+  } finally {
+    $("go").disabled = false;
+    $("go").textContent = "Make stories";
+  }
+});
+</script>
+</body>
+</html>

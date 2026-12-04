@@ -1,0 +1,6 @@
+build/
+.story/
+tools/.venv/
+*.dSYM
+__pycache__/
+.DS_Store
