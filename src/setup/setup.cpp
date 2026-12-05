@@ -1,5 +1,5 @@
-#include "setup.h"
-
+#include "setup/setup.h"
+#include "decode/decode.h"
 #include <cstring>
 #include <iostream>
 
@@ -48,8 +48,18 @@ bool process_images(std::ofstream& photos_file, const fs::path& dir_path) {
       type = sniff_type(bytes, static_cast<std::size_t>(file.gcount()));
     }
 
+    // Images only: decode a small upright copy. If that fails, it's SKIP too.
+    std::optional<Image> img;
+    if (std::strcmp(type, "SKIP") != 0) {
+      img = load_small(entry.path(), 1500);
+      if (!img) type = "SKIP";
+    }
+
     photos_file << R"({"file": ")" << entry.path().filename().string()
-                << R"(", "type": ")" << type << R"("})" << "\n";
+                << R"(", "type": ")" << type << R"(")";
+    if (img) photos_file << R"(, "w": )" << img->w << R"(, "h": )" << img->h;
+    photos_file << "}\n";
+    // img (and its pixels) is freed here, before the next photo.
   }
   return true;
 }

@@ -15,6 +15,8 @@ file(GLOB_RECURSE STORY_LIB_SOURCES CONFIGURE_DEPENDS src/*.cpp)
 list(REMOVE_ITEM STORY_LIB_SOURCES ${PROJECT_SOURCE_DIR}/src/main.cpp)
 if(STORY_LIB_SOURCES)
   add_library(story_lib STATIC ${STORY_LIB_SOURCES})
+  # Apple's image libraries, used only by src/decode/decode.cpp (macOS/iOS only).
+  target_link_libraries(story_lib PUBLIC "-framework ImageIO" "-framework CoreGraphics" "-framework CoreFoundation")
 else()
   # Task 1 has no library code yet and CMake refuses an empty static library.
   # This branch stops mattering once Task 2 adds src/util/arena.cpp.
@@ -39,3 +41,6 @@ endfunction()
 story_test(smoke)
 target_compile_definitions(test_smoke PRIVATE STORY_BIN="$<TARGET_FILE:story>")
 add_dependencies(test_smoke story)
+
+story_test(setup)
+story_test(decode)   # real-photo checks need STORY_TWIN_PEAKS_DIR, otherwise skipped

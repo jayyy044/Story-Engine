@@ -1,7 +1,7 @@
 #include <filesystem>
 #include <iostream>
 
-#include "setup.h"
+#include "setup/setup.h"
 
 namespace fs = std::filesystem;
 

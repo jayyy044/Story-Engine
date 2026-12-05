@@ -15,8 +15,10 @@ bool create_story_folder(const std::filesystem::path& dir_path);
 std::optional<std::ofstream> create_photo_tracker(const std::filesystem::path& file_path);
 
 // Writes one line per file in dir_path to photos_file:
-//   {"file": "<name>", "type": "JPEG" | "PNG" | "HEIC" | "SKIP"}
-// Folders are not listed. Files that can't be read are SKIP.
+//   {"file": "<name>", "type": "JPEG" | "PNG" | "HEIC", "w": <int>, "h": <int>}
+//   {"file": "<name>", "type": "SKIP"}
+// w and h are the upright size after shrinking to a long side of 1500.
+// Folders are not listed. Files that can't be read or decoded are SKIP.
 bool process_images(std::ofstream& photos_file, const std::filesystem::path& dir_path);
 
 // Image type from a file's first bytes: "JPEG", "PNG", "HEIC" or "SKIP".
