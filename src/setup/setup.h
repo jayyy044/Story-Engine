@@ -16,7 +16,8 @@ std::optional<std::ofstream> create_photo_tracker(const std::filesystem::path& f
 
 // Writes one line per file in dir_path to photos_file:
 //   {"file": "<name>", "type": "JPEG" | "PNG" | "HEIC", "w": <int>, "h": <int>,
-//    "time": <seconds since 1970, 3 decimals; -1 if unknown>, "make": "<text>", "model": "<text>"}
+//    "time": <seconds since 1970, 3 decimals; -1 if unknown>, "make": "<text>", "model": "<text>",
+//    "dhash": "<16 hex digits>", "sharpness": <number, 1 decimal>}
 //   {"file": "<name>", "type": "SKIP"}
 // w and h are the upright size after shrinking to a long side of 1500.
 // make/model are "" when the photo has no camera info.

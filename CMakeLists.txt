@@ -44,3 +44,4 @@ add_dependencies(test_smoke story)
 
 story_test(setup)
 story_test(decode)   # real-photo checks need STORY_TWIN_PEAKS_DIR, otherwise skipped
+story_test(analyze)

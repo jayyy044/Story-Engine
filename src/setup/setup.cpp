@@ -1,5 +1,6 @@
 #include "setup/setup.h"
 #include "decode/decode.h"
+#include "analyze/analyze.h"
 #include <cstdio>
 #include <cstring>
 #include <iostream>
@@ -73,10 +74,15 @@ bool process_images(std::ofstream& photos_file, const fs::path& dir_path) {
     if (img) {
       char time[32];
       std::snprintf(time, sizeof time, "%.3f", img->time);  // -1.000 if unknown
+      char hash[17], sharp[32];
+      std::snprintf(hash, sizeof hash, "%016llx", static_cast<unsigned long long>(dhash(*img)));
+      std::snprintf(sharp, sizeof sharp, "%.1f", sharpness(*img));
       photos_file << R"(, "w": )" << img->w << R"(, "h": )" << img->h
                   << R"(, "time": )" << time
                   << R"(, "make": ")" << json_escape(img->make)
-                  << R"(", "model": ")" << json_escape(img->model) << R"(")";
+                  << R"(", "model": ")" << json_escape(img->model) << R"(")"
+                  << R"(, "dhash": ")" << hash << R"(")"
+                  << R"(, "sharpness": )" << sharp;
     }
     photos_file << "}\n";
     // img (and its pixels) is freed here, before the next photo.
