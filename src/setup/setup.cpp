@@ -1,5 +1,6 @@
 #include "setup/setup.h"
 #include "decode/decode.h"
+#include <cstdio>
 #include <cstring>
 #include <iostream>
 
@@ -35,6 +36,18 @@ std::optional<std::ofstream> create_photo_tracker(const fs::path& file_path) {
   return file;
 }
 
+// Text made safe to put between quotes in JSON: escapes " and \ and control
+// characters. File names and camera names come from outside, so never trust them.
+static std::string json_escape(const std::string& s) {
+  std::string out;
+  for (unsigned char c : s) {
+    if (c == '"' || c == '\\') { out += '\\'; out += static_cast<char>(c); }
+    else if (c < 0x20) { char buf[8]; std::snprintf(buf, sizeof buf, "\\u%04x", c); out += buf; }
+    else out += static_cast<char>(c);
+  }
+  return out;
+}
+
 bool process_images(std::ofstream& photos_file, const fs::path& dir_path) {
   for (const auto& entry : fs::directory_iterator(dir_path)) {
     if (!entry.is_regular_file()) continue;
@@ -55,9 +68,16 @@ bool process_images(std::ofstream& photos_file, const fs::path& dir_path) {
       if (!img) type = "SKIP";
     }
 
-    photos_file << R"({"file": ")" << entry.path().filename().string()
+    photos_file << R"({"file": ")" << json_escape(entry.path().filename().string())
                 << R"(", "type": ")" << type << R"(")";
-    if (img) photos_file << R"(, "w": )" << img->w << R"(, "h": )" << img->h;
+    if (img) {
+      char time[32];
+      std::snprintf(time, sizeof time, "%.3f", img->time);  // -1.000 if unknown
+      photos_file << R"(, "w": )" << img->w << R"(, "h": )" << img->h
+                  << R"(, "time": )" << time
+                  << R"(, "make": ")" << json_escape(img->make)
+                  << R"(", "model": ")" << json_escape(img->model) << R"(")";
+    }
     photos_file << "}\n";
     // img (and its pixels) is freed here, before the next photo.
   }
