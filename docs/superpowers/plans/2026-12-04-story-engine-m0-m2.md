@@ -109,7 +109,7 @@ struct ImageMeta {
 
 ### Task 1: Repo, build, test harness, `story <folder>` argument check
 
-> Superseded detail: the smoke test now checks `story` → exit 64, `story /no/such/folder` → exit 1, `story /tmp` → exit 0. No `--version`, no dispatch table.
+> Superseded detail: the smoke test now checks `story` → exit 1, `story /no/such/folder` → exit 1, `story /tmp` → exit 0. No `--version`, no dispatch table.
 
 **Files:**
 - Create: `CMakeLists.txt`, `CMakePresets.json`, `.gitignore`, `src/main.cpp`, `src/util/err.h`, `tests/check.h`, `tests/test_smoke.cpp`

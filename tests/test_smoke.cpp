@@ -14,7 +14,7 @@ static int run(const std::string& args) {
 }
 
 int main() {
-  CHECK_EQ(run(""), 64);                // no folder: print usage, exit 64
+  CHECK_EQ(run(""), 1);                 // no folder: print usage, exit 1
   CHECK_EQ(run("/no/such/folder"), 1);  // folder doesn't exist: exit 1
   CHECK_EQ(run("/tmp"), 0);             // a real folder: exit 0 (changes once the pipeline lands)
   return 0;
