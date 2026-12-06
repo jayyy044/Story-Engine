@@ -1,4 +1,5 @@
 #include "decode/decode.h"
+#include "util/cf.h"
 
 #include <ImageIO/ImageIO.h>
 #include <CoreGraphics/CoreGraphics.h>
@@ -7,19 +8,7 @@
 #include <cctype>
 #include <cstdio>
 #include <ctime>
-#include <memory>
 #include <string>
-#include <type_traits>
-
-// Apple's rule: anything you get from a function with "Create" or "Copy" in its
-// name, you must CFRelease. CFPtr does that for you when it goes out of scope
-// (RAII), so every early `return std::nullopt` cleans up on its own.
-//   CFPtr<CFURLRef> url(CFURLCreate...(...));   use url.get() to pass it on
-struct CFReleaser {
-  void operator()(CFTypeRef p) const { if (p) CFRelease(p); }
-};
-template <class T>
-using CFPtr = std::unique_ptr<std::remove_pointer_t<T>, CFReleaser>;
 
 // Text value for `key` in `dict`, or "" if the dict, the key, or a string isn't there.
 // The value is borrowed ("Get"), so nothing to release.

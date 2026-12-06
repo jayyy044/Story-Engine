@@ -1,6 +1,9 @@
 #include "setup/setup.h"
 #include "decode/decode.h"
 #include "analyze/analyze.h"
+#include "judge/apple.h"
+#include "judge/clip.h"
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <iostream>
@@ -50,6 +53,11 @@ static std::string json_escape(const std::string& s) {
 }
 
 bool process_images(std::ofstream& photos_file, const fs::path& dir_path) {
+  // Loaded once for the whole folder. STORY_CLIP_MODEL is set in CMakeLists.txt.
+  // Without the model every "clip" is null; the rest still runs.
+  ClipScorer clip(STORY_CLIP_MODEL);
+  if (!clip.ok()) std::cerr << "Warning: no CLIP-IQA+ model, so \"clip\" will be null for every photo\n";
+
   for (const auto& entry : fs::directory_iterator(dir_path)) {
     if (!entry.is_regular_file()) continue;
 
@@ -83,6 +91,19 @@ bool process_images(std::ofstream& photos_file, const fs::path& dir_path) {
                   << R"(", "model": ")" << json_escape(img->model) << R"(")"
                   << R"(, "dhash": ")" << hash << R"(")"
                   << R"(, "sharpness": )" << sharp;
+
+      // The intelligence layer. null when a scorer fails on this photo.
+      // (Apple's score can be -1, so -1 can't mean "unknown" here.)
+      char num[32];
+      std::optional<AppleScore> apple = apple_score(entry.path());
+      if (apple && !std::isfinite(apple->score)) apple.reset();
+      if (apple) std::snprintf(num, sizeof num, "%.4f", apple->score);
+      photos_file << R"(, "aesthetic": )" << (apple ? num : "null")
+                  << R"(, "utility": )" << (!apple ? "null" : apple->utility ? "true" : "false");
+      std::optional<float> quality = clip.score(*img);
+      if (quality && !std::isfinite(*quality)) quality.reset();
+      if (quality) std::snprintf(num, sizeof num, "%.4f", *quality);
+      photos_file << R"(, "clip": )" << (quality ? num : "null");
     }
     photos_file << "}\n";
     // img (and its pixels) is freed here, before the next photo.
