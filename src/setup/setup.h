@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <optional>
+#include "judge/clip.h"
 
 // Creates dir_path if it's missing. Returns false (and says why on stderr) if
 // it can't, or if a file that isn't a folder already has that name.
@@ -21,7 +22,7 @@ std::optional<std::ofstream> create_photo_tracker(const std::filesystem::path& f
 // w and h are the upright size after shrinking to a long side of 1500.
 // make/model are "" when the photo has no camera info.
 // Folders are not listed. Files that can't be read or decoded are SKIP.
-bool process_images(std::ofstream& photos_file, const std::filesystem::path& dir_path);
+bool process_images(std::ofstream& photos_file, const std::filesystem::path& dir_path,  Clip& model);
 
 // Image type from a file's first bytes: "JPEG", "PNG", "HEIC" or "SKIP".
 // Needs at least 12 bytes; fewer is always "SKIP".

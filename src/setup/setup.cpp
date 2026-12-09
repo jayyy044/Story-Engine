@@ -48,7 +48,7 @@ static std::string json_escape(const std::string& s) {
   return out;
 }
 
-bool process_images(std::ofstream& photos_file, const fs::path& dir_path) {
+bool process_images(std::ofstream& photos_file, const fs::path& dir_path, Clip& model) {
   for (const auto& entry : fs::directory_iterator(dir_path)) {
     if (!entry.is_regular_file()) continue;
 

@@ -17,6 +17,11 @@ if(STORY_LIB_SOURCES)
   add_library(story_lib STATIC ${STORY_LIB_SOURCES})
   # Apple's image libraries, used only by src/decode/decode.cpp (macOS/iOS only).
   target_link_libraries(story_lib PUBLIC "-framework ImageIO" "-framework CoreGraphics" "-framework CoreFoundation")
+  # ONNX Runtime runs the CLIP model (src/judge/clip.cpp). brew install onnxruntime
+  find_package(onnxruntime REQUIRED)
+  target_link_libraries(story_lib PUBLIC onnxruntime::onnxruntime)
+  # The model file: git-ignored, fetched by tools/get_model.sh.
+  target_compile_definitions(story_lib PUBLIC STORY_CLIP_MODEL="${PROJECT_SOURCE_DIR}/models/clipiqa_img.onnx")
 else()
   # Task 1 has no library code yet and CMake refuses an empty static library.
   # This branch stops mattering once Task 2 adds src/util/arena.cpp.
@@ -44,3 +49,4 @@ add_dependencies(test_smoke story)
 
 story_test(setup)
 story_test(decode)   # real-photo checks need STORY_TWIN_PEAKS_DIR, otherwise skipped
+story_test(clip)     # the real-model check needs models/clipiqa_img.onnx, otherwise skipped
