@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Story engine workflow</title>
+<meta name="claude:search" content="A box diagram of a C++ command-line program that turns a folder of photos into Instagram Story slides, built one box at a time. Numbered boxes joined by arrows show each job in order: the photo folder, main.cpp checking the path, loading the CLIP model, then making the .story folder, each with the code that does it.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@600&family=Inter:wght@400;600&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#16191c);--ink:light-dark(#111315,#eef1f3);--steel:light-dark(#d5dbe0,#2a3036);--soft:light-dark(#eef1f3,#1f2428);--mute:light-dark(#5b646c,#9aa4ad)}
+:root[data-theme=light]{color-scheme:light}
+:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Inter,system-ui,sans-serif;overflow-x:clip}
+main{padding:clamp(28px,5vw,64px) max(5vw,16px);max-width:1240px;margin:0 auto}
+h1{font:600 clamp(32px,5vw,44px)/1.05 "Inter Tight",Inter,system-ui,sans-serif;letter-spacing:-.02em;margin:0 0 28px}
+code{font:14px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;overflow-wrap:anywhere}
+.box{max-width:34rem;border:3px solid var(--ink);background:var(--bg)}
+.bh{display:flex;align-items:center;gap:14px;padding:12px 16px;border-bottom:3px solid var(--ink)}
+.num{display:grid;place-items:center;width:36px;height:36px;background:var(--ink);color:var(--bg);font:600 20px/1 "Inter Tight",Inter,sans-serif;flex:none}
+.bh h2{font:600 22px/1.1 "Inter Tight",Inter,sans-serif;margin:0}
+.pic{display:block;width:100%;height:auto;background:var(--soft);padding:18px 18px 0}
+dl{margin:0;padding:14px 16px 16px;display:grid;gap:10px}
+dl div{display:grid;grid-template-columns:6.5em minmax(0,1fr);gap:12px}
+dt{font-weight:600}
+dd{margin:0}
+.flow{display:grid;grid-template-columns:minmax(0,1fr);gap:6px;max-width:48rem}
+.flow .box{max-width:none}
+.arrow{display:grid;justify-items:center;gap:2px;padding:4px 0;color:var(--ink);font-size:13px;font-weight:600}
+.arrow svg{transform:rotate(90deg);margin-block:28px}
+pre{margin:0 16px;padding:12px 14px;background:var(--soft);white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace}
+pre code{font:inherit}
+.cap{margin:0;padding:10px 16px 16px;font-size:14px;color:var(--mute)}
+</style>
+</head>
+<body>
+<main>
+  <h1>Story engine workflow</h1>
+
+  <div class="flow">
+  <article class="box" aria-labelledby="b1">
+    <div class="bh"><span class="num">1</span><h2 id="b1">Photo folder</h2></div>
+
+    <svg class="pic" viewBox="0 0 360 200" role="img" aria-label="A folder holding JPEG, HEIC and PNG photos">
+      <path d="M16 34 H120 L136 52 H336 Q344 52 344 60 V184 Q344 192 336 192 H24 Q16 192 16 184 Z" fill="var(--steel)"/>
+      <g transform="translate(16 0) rotate(-6 68 82)"><rect x="40" y="44" width="56" height="76" rx="4" fill="var(--bg)" stroke="currentColor" stroke-width="2"/><text x="68" y="60" text-anchor="middle" font-size="12" font-weight="600" fill="currentColor">JPG</text><rect x="46" y="66" width="44" height="30" fill="var(--soft)"/><polyline points="46,96 58,80 66,88 74,76 90,96" fill="none" stroke="currentColor" stroke-width="2"/></g>
+      <g transform="translate(50 0) rotate(-2 130 74)"><rect x="102" y="36" width="56" height="76" rx="4" fill="var(--bg)" stroke="currentColor" stroke-width="2"/><text x="130" y="52" text-anchor="middle" font-size="12" font-weight="600" fill="currentColor">HEIC</text><rect x="108" y="58" width="44" height="30" fill="var(--soft)"/><polyline points="108,88 120,72 128,80 136,68 152,88" fill="none" stroke="currentColor" stroke-width="2"/></g>
+      <g transform="translate(84 0) rotate(3 192 86)"><rect x="164" y="48" width="56" height="76" rx="4" fill="var(--bg)" stroke="currentColor" stroke-width="2"/><text x="192" y="64" text-anchor="middle" font-size="12" font-weight="600" fill="currentColor">PNG</text><rect x="170" y="70" width="44" height="30" fill="var(--soft)"/><polyline points="170,100 182,84 190,92 198,80 214,100" fill="none" stroke="currentColor" stroke-width="2"/></g>
+      <path d="M10 104 H350 Q356 104 355 110 L344 186 Q343 194 335 194 H25 Q17 194 16 186 L5 110 Q4 104 10 104 Z" fill="var(--ink)"/>
+      <text x="30" y="160" font-size="20" font-weight="600" fill="var(--bg)">folder name</text>
+    </svg>
+
+    <dl>
+      <div><dt>You type</dt><dd><code>story &lt;folder name&gt;</code></dd></div>
+      <div><dt>Inside</dt><dd>Photos as JPEG, HEIC or PNG.</dd></div>
+    </dl>
+  </article>
+  <div class="arrow" aria-hidden="true"><svg viewBox="0 0 80 20" width="80" height="20"><line x1="0" y1="10" x2="64" y2="10" stroke="currentColor" stroke-width="3"/><polygon points="62,3 80,10 62,17" fill="currentColor"/></svg></div>
+  <article class="box" aria-labelledby="b2">
+    <div class="bh"><span class="num">2</span><h2 id="b2">main.cpp checks the path</h2></div>
+    <dl>
+      <div><dt>File</dt><dd><code>src/main.cpp</code>, the first code that runs</dd></div>
+      <div><dt>First</dt><dd>Checks a path was typed, then that it is a folder. If not, prints why and stops.</dd></div>
+    </dl>
+    <pre><code>int main(int argc, char* argv[]) {
+  if (argc &lt; 2) {
+      std::cerr &lt;&lt; "Please provide a path\n";
+      return 1;
+  }
+
+  fs::path target_path = argv[1];
+  if (!fs::is_directory(target_path)) { std::cerr &lt;&lt; "Valid path was not provided\n"; return 1; }</code></pre>
+    <p class="cap"><code>main.cpp:9-16</code>. <code>argc</code> counts the words typed: <code>story</code> and the folder make 2. <code>argv[1]</code> is the folder.</p>
+  </article>
+  <div class="arrow" aria-hidden="true"><svg viewBox="0 0 80 20" width="80" height="20"><line x1="0" y1="10" x2="64" y2="10" stroke="currentColor" stroke-width="3"/><polygon points="62,3 80,10 62,17" fill="currentColor"/></svg></div>
+  <article class="box" aria-labelledby="b3">
+    <div class="bh"><span class="num">3</span><h2 id="b3">Load the CLIP model</h2></div>
+    <dl>
+      <div><dt>File</dt><dd><code>src/main.cpp</code> asks for it; the loading code is in <code>src/judge/clip.cpp</code></dd></div>
+      <div><dt>What</dt><dd>Opens the model file once for the whole run. If it's missing or broken, prints why and stops before touching the folder.</dd></div>
+      <div><dt>Model</dt><dd><code>models/clipiqa_img.onnx</code>. CMake bakes this path in as <code>STORY_CLIP_MODEL</code>.</dd></div>
+    </dl>
+    <pre><code>// main.cpp:19-20
+Clip clip(STORY_CLIP_MODEL);
+if(!clip.ok()) {return 1;}
+
+// clip.cpp:9-24
+Clip::Clip(const fs::path&amp; model_path) {
+    try{
+        session = Ort::Session(env, model_path.c_str(), Ort::SessionOptions{});
+    }
+    catch (const Ort::Exception&amp; e){
+        std::cerr &lt;&lt; "ONNX Runtime failed to initialize: " &lt;&lt; e.what() &lt;&lt; "\n";
+        session = Ort::Session{nullptr};
+    }
+}
+
+bool Clip::ok() const {
+    if (static_cast&lt;OrtSession*&gt;(session) == nullptr) {
+        return false;
+    }
+    return true;
+}</code></pre>
+    <p class="cap"><code>Ort::Session</code> is the model loaded into memory. If loading fails, <code>session</code> stays empty, <code>ok()</code> is false, and <code>main</code> stops.</p>
+  </article>
+  <div class="arrow" aria-hidden="true"><svg viewBox="0 0 80 20" width="80" height="20"><line x1="0" y1="10" x2="64" y2="10" stroke="currentColor" stroke-width="3"/><polygon points="62,3 80,10 62,17" fill="currentColor"/></svg></div>
+  <article class="box" aria-labelledby="b4">
+    <div class="bh"><span class="num">4</span><h2 id="b4">Make the .story folder</h2></div>
+    <dl>
+      <div><dt>File</dt><dd><code>src/main.cpp</code> asks for it; the folder code is in <code>src/setup/setup.cpp</code></dd></div>
+      <div><dt>What</dt><dd>Makes a hidden <code>.story</code> folder inside the photo folder, for the program's own files.</dd></div>
+      <div><dt>Fails when</dt><dd>A plain file is already named <code>.story</code>, or the folder can't be created. Prints why and stops.</dd></div>
+    </dl>
+    <pre><code>// main.cpp:22-23
+  fs::path story_path = target_path / ".story";
+  if (!create_story_folder(story_path)) return 1;
+
+// setup.cpp:9-26
+bool create_story_folder(const fs::path&amp; dir_path) {
+  std::error_code ec;
+
+  bool created = fs::create_directory(dir_path, ec);
+
+  if (ec) {
+      std::cerr &lt;&lt; "Error creating directory: " &lt;&lt; ec.message()
+                &lt;&lt; " (Code: " &lt;&lt; ec.value() &lt;&lt; ")\n";
+      return false;
+  }
+
+  if (!created &amp;&amp; !fs::is_directory(dir_path, ec)) {
+    std::cerr &lt;&lt; "Error: A non-directory file already exists at " &lt;&lt; dir_path &lt;&lt; "\n";
+    return false;
+  }
+
+  return true;
+}</code></pre>
+    <p class="cap">If <code>.story</code> is already a folder, the check passes and the run reuses it. A plain file with that name stops the run.</p>
+  </article>
+  </div>
+</main>
+</body>
+</html>

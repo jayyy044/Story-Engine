@@ -71,6 +71,7 @@ bool process_images(std::ofstream& photos_file, const fs::path& dir_path, Clip& 
     photos_file << R"({"file": ")" << json_escape(entry.path().filename().string())
                 << R"(", "type": ")" << type << R"(")";
     if (img) {
+      std::optional<ClipOut> out = model.run(*img);
       char time[32];
       std::snprintf(time, sizeof time, "%.3f", img->time);  // -1.000 if unknown
       photos_file << R"(, "w": )" << img->w << R"(, "h": )" << img->h
