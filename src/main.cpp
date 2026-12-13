@@ -1,8 +1,8 @@
 #include <filesystem>
 #include <iostream>
-
+#include "judge/clip/clip.h"
 #include "setup/setup.h"
-#include "judge/clip.h"
+#include "judge/review/review.h"
 
 namespace fs = std::filesystem;
 
@@ -30,8 +30,23 @@ int main(int argc, char* argv[]) {
   auto embeddings_file = create_embedding_file(embeddings_path);
   if (!embeddings_file) return 1;
 
- 
-  if (!process_images(*photos_file, *embeddings_file, target_path, clip)) return 1;
+  auto scored = process_images(*photos_file, *embeddings_file, target_path, clip);
+  if (!scored) return 1;
+
+  // Push the last rows to disk: grouping reads embeddings.f32 back.
+  embeddings_file->close();
+  if (!*embeddings_file) { std::cerr << "Error: could not finish writing embeddings.f32\n"; return 1; }
+
+  Flagged flagged_imgs = flag_low(*scored);
+  if(flagged_imgs.median == 0) {
+    std::cerr << "No image data was provided \n";
+    return 1;
+  }
+
+  auto grouped_imgs = similar_imgs(embeddings_path);
+  if (!grouped_imgs) return 1;
+  
+
 
   return 0;
 }

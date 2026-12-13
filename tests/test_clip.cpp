@@ -1,7 +1,7 @@
 // Clip: loads the CLIP model once, or reports why it couldn't.
 // The real-model check needs models/clipiqa_img.onnx (tools/get_model.sh), otherwise skipped.
 #include "check.h"
-#include "judge/clip.h"
+#include "judge/clip/clip.h"
 
 #include <cstdio>
 #include <filesystem>

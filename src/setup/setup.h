@@ -6,7 +6,9 @@
 #include <filesystem>
 #include <fstream>
 #include <optional>
-#include "judge/clip.h"
+#include <string>
+#include <vector>
+#include "judge/clip/clip.h"
 
 // Creates dir_path if it's missing. Returns false (and says why on stderr) if
 // it can't, or if a file that isn't a folder already has that name.
@@ -30,8 +32,13 @@ std::optional<std::ofstream> create_embedding_file(const std::filesystem::path& 
 // make/model are "" when the photo has no camera info.
 // Folders are not listed. Files that can't be read or decoded are SKIP.
 // Prints "N photos: decode X s, clip Y s, Z without score" at the end.
-// Returns false only if embedding_file can't be written.
-bool process_images(std::ofstream& photos_file, std::ofstream& embedding_file, const std::filesystem::path& dir_path,  Clip& model);
+// Returns every photo that got a score, in embeddings.f32 row order: list[i] is row i.
+// nullopt only if embedding_file can't be written.
+struct Scored {
+  std::string file;  // file name, as in photos.jsonl
+  float score;       // CLIP-IQA+ quality, 0-1
+};
+std::optional<std::vector<Scored>> process_images(std::ofstream& photos_file, std::ofstream& embedding_file, const std::filesystem::path& dir_path,  Clip& model);
 
 // Image type from a file's first bytes: "JPEG", "PNG", "HEIC" or "SKIP".
 // Needs at least 12 bytes; fewer is always "SKIP".

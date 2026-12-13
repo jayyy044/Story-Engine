@@ -17,6 +17,8 @@ if(STORY_LIB_SOURCES)
   add_library(story_lib STATIC ${STORY_LIB_SOURCES})
   # Apple's image libraries, used only by src/decode/decode.cpp (macOS/iOS only).
   target_link_libraries(story_lib PUBLIC "-framework ImageIO" "-framework CoreGraphics" "-framework CoreFoundation")
+  # Apple's maths library: cblas_sgemm for all-pairs similarity (src/judge/review/review.cpp).
+  target_link_libraries(story_lib PUBLIC "-framework Accelerate")
   # ONNX Runtime runs the CLIP model (src/judge/clip.cpp). brew install onnxruntime
   find_package(onnxruntime REQUIRED)
   target_link_libraries(story_lib PUBLIC onnxruntime::onnxruntime)
@@ -50,3 +52,4 @@ add_dependencies(test_smoke story)
 story_test(setup)
 story_test(decode)   # real-photo checks need STORY_TWIN_PEAKS_DIR, otherwise skipped
 story_test(clip)     # the real-model check needs models/clipiqa_img.onnx, otherwise skipped
+story_test(review)   # flag_low + similar_imgs on made-up scores and embeddings
