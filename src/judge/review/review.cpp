@@ -4,6 +4,7 @@
 #include <vector>
 #include "setup/setup.h"
 #include "review.h"
+#include <cstdio>
 #include <fstream>
 #include <iostream>
 #include <algorithm>
@@ -12,7 +13,6 @@
 #include <filesystem>
 #include <numeric>
 #include <optional>
-
 
 
 Flagged flag_low(const std::vector<Scored>& scored){
@@ -132,4 +132,60 @@ std::optional<std::vector<std::vector<int>>> similar_imgs(const std::filesystem:
     }
 
     return groups;
+}
+
+ static std::optional<std::ofstream> create_review_file(const std::filesystem::path& file_path) {
+  std::ofstream file(file_path);
+  if (!file.is_open()) {
+      std::cerr << "Error: Could not create file at " << file_path << "\n";
+      return std::nullopt;
+  }
+
+  // Hand ownership of the open file to the caller
+  return file;
+}
+
+bool store_review_data(const std::filesystem::path& file_path, const std::vector<Scored>& scored, const Flagged& flags, const std::vector<std::vector<int>>& groups){
+    auto review_file = create_review_file(file_path);
+    if (!review_file) return false;
+    std::ofstream& out = *review_file;
+
+    // Positions -> quoted, escaped file names. A position past the end of scored
+    // means embeddings.f32 and the list disagree: refuse rather than read garbage.
+    bool bad_position = false;
+    auto write_name = [&](int i) {
+        if (i < 0 || static_cast<std::size_t>(i) >= scored.size()) { bad_position = true; return; }
+        out << '"' << json_escape(scored[i].file) << '"';
+    };
+
+    char median[16], cutoff[16];
+    std::snprintf(median, sizeof median, "%.4f", flags.median);
+    std::snprintf(cutoff, sizeof cutoff, "%.4f", flags.threshold);
+    out << R"({"median": )" << median << R"(, "flag_below": )" << cutoff << R"(, "flagged": [)";
+    for (std::size_t k = 0; k < flags.flagged.size(); ++k) {
+        if (k > 0) out << ", ";  // JSON allows no comma after the last item
+        write_name(flags.flagged[k]);
+    }
+    out << R"(], "groups": [)";
+    for (std::size_t g = 0; g < groups.size(); ++g) {
+        if (g > 0) out << ", ";
+        out << '[';
+        for (std::size_t k = 0; k < groups[g].size(); ++k) {
+            if (k > 0) out << ", ";
+            write_name(groups[g][k]);
+        }
+        out << ']';
+    }
+    out << "]}\n";
+
+    if (bad_position) {
+        std::cerr << "Error: a photo position doesn't match the scored list; " << file_path << " is wrong\n";
+        return false;
+    }
+    out.close();
+    if (!out) {
+        std::cerr << "Error: could not finish writing " << file_path << "\n";
+        return false;
+    }
+    return true;
 }

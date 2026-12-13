@@ -49,7 +49,7 @@ std::optional<std::ofstream> create_embedding_file(const fs::path& file_path){
 
 // Text made safe to put between quotes in JSON: escapes " and \ and control
 // characters. File names and camera names come from outside, so never trust them.
-static std::string json_escape(const std::string& s) {
+std::string json_escape(const std::string& s) {
   std::string out;
   for (unsigned char c : s) {
     if (c == '"' || c == '\\') { out += '\\'; out += static_cast<char>(c); }

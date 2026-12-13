@@ -8,6 +8,7 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <random>
 #include <string>
 #include <vector>
@@ -107,6 +108,30 @@ int main() {
     // Groups come out ordered by their smallest position; positions ascending inside.
     CHECK(*g == (std::vector<std::vector<int>>{{10, 300}, {20, 500, 599}, {100, 101}, {255, 256}, {511, 512}}));
   }
+
+  // ---- store_review_data -------------------------------------------------
+  {  // exact text: names (not positions), 4 decimals, no trailing commas, quotes escaped
+    std::vector<Scored> s = {{"a.jpg", 0.7f}, {"say \"hi\".jpg", 0.3f}, {"c.jpg", 0.4f}, {"d.jpg", 0.7f}};
+    Flagged f{0.55f, 0.495f, {1, 2}};
+    std::vector<std::vector<int>> g = {{0, 3}, {1, 2}};
+    fs::path p = dir / "review.json";
+    CHECK(store_review_data(p, s, f, g));
+    std::ifstream in(p);
+    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    CHECK_EQ(text, std::string(
+        R"({"median": 0.5500, "flag_below": 0.4950, "flagged": ["say \"hi\".jpg", "c.jpg"], )"
+        R"("groups": [["a.jpg", "d.jpg"], ["say \"hi\".jpg", "c.jpg"]]})" "\n"));
+  }
+  {  // nothing flagged, no groups: still valid JSON with empty lists
+    CHECK(store_review_data(dir / "empty.json", {}, Flagged{0.0f, 0.0f, {}}, {}));
+    std::ifstream in(dir / "empty.json");
+    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    CHECK_EQ(text, std::string(R"({"median": 0.0000, "flag_below": 0.0000, "flagged": [], "groups": []})" "\n"));
+  }
+  // A folder that doesn't exist: false, not a crash.
+  CHECK(!store_review_data(dir / "no" / "such" / "review.json", {}, Flagged{0.0f, 0.0f, {}}, {}));
+  // A position past the end of the list: false (list and embeddings disagree).
+  CHECK(!store_review_data(dir / "bad.json", {{"a.jpg", 0.5f}}, Flagged{0.5f, 0.45f, {}}, {{0, 5}}));
 
   fs::remove_all(dir);
   return 0;

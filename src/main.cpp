@@ -45,6 +45,9 @@ int main(int argc, char* argv[]) {
 
   auto grouped_imgs = similar_imgs(embeddings_path);
   if (!grouped_imgs) return 1;
+
+  fs::path review_path = story_path / "review.json";
+  if (!store_review_data(review_path, *scored, flagged_imgs, *grouped_imgs)) return 1;
   
 
 

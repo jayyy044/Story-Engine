@@ -40,6 +40,10 @@ struct Scored {
 };
 std::optional<std::vector<Scored>> process_images(std::ofstream& photos_file, std::ofstream& embedding_file, const std::filesystem::path& dir_path,  Clip& model);
 
+// Text made safe to put between quotes in JSON: escapes " and backslash and control characters.
+// Used for every name that came from outside (file names, camera names).
+std::string json_escape(const std::string& s);
+
 // Image type from a file's first bytes: "JPEG", "PNG", "HEIC" or "SKIP".
 // Needs at least 12 bytes; fewer is always "SKIP".
 const char* sniff_type(const unsigned char* bytes, std::size_t n);

@@ -26,3 +26,6 @@ constexpr std::size_t kDim = 1024;
 Flagged flag_low(const std::vector<Scored>& scored);
 
 std::optional<std::vector<std::vector<int>>> similar_imgs(const std::filesystem::path& embedding_path);
+
+bool store_review_data(const std::filesystem::path& file_path, const std::vector<Scored>& scored, const Flagged& flags, const std::vector<std::vector<int>>& groups);
+                  
