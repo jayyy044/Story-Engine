@@ -1,5 +1,6 @@
 #include "setup/setup.h"
 #include "decode/decode.h"
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <iostream>
@@ -36,6 +37,16 @@ std::optional<std::ofstream> create_photo_tracker(const fs::path& file_path) {
   return file;
 }
 
+std::optional<std::ofstream> create_embedding_file(const fs::path& file_path){
+  std::ofstream file(file_path, std::ios::binary);
+  if (!file.is_open()) {
+    std::cerr << "Error: Could not create file at " << file_path << "\n";
+    return std::nullopt;
+  }
+
+  return file;
+}
+
 // Text made safe to put between quotes in JSON: escapes " and \ and control
 // characters. File names and camera names come from outside, so never trust them.
 static std::string json_escape(const std::string& s) {
@@ -48,7 +59,11 @@ static std::string json_escape(const std::string& s) {
   return out;
 }
 
-bool process_images(std::ofstream& photos_file, const fs::path& dir_path, Clip& model) {
+bool process_images(std::ofstream& photos_file, std::ofstream& embedding_file, const fs::path& dir_path, Clip& model) {
+  using Clock = std::chrono::steady_clock;
+  int emb_row = 0;   // next free row in embeddings.f32 = photos with a score so far
+  int no_score = 0;  // decoded photos the model failed on
+  Clock::duration decode_time{}, clip_time{};
   for (const auto& entry : fs::directory_iterator(dir_path)) {
     if (!entry.is_regular_file()) continue;
 
@@ -64,14 +79,33 @@ bool process_images(std::ofstream& photos_file, const fs::path& dir_path, Clip& 
     // Images only: decode a small upright copy. If that fails, it's SKIP too.
     std::optional<Image> img;
     if (std::strcmp(type, "SKIP") != 0) {
+      auto t0 = Clock::now();
       img = load_small(entry.path(), 1500);
+      decode_time += Clock::now() - t0;
       if (!img) type = "SKIP";
     }
 
     photos_file << R"({"file": ")" << json_escape(entry.path().filename().string())
                 << R"(", "type": ")" << type << R"(")";
     if (img) {
+      auto t0 = Clock::now();
       std::optional<ClipOut> out = model.run(*img);
+      clip_time += Clock::now() - t0;
+      if(!out){
+        // No score / emb for this photo; the run keeps going.
+        std::cerr << "No score for " << entry.path().filename().string() << "\n";
+        ++no_score;
+      }
+      else {
+        char score[16];
+        std::snprintf(score, sizeof score, "%.4f", out->score);
+        photos_file << R"(, "score": )" << score << R"(, "emb": )" << emb_row;
+        // Row emb_row of embeddings.f32 = this photo's 1024 floats.
+        embedding_file.write(reinterpret_cast<const char*>(out->embed.data()),
+                             out->embed.size() * sizeof(float));
+        if (!embedding_file) { std::cerr << "Error: could not write embeddings.f32\n"; return false; }
+        ++emb_row;
+      }
       char time[32];
       std::snprintf(time, sizeof time, "%.3f", img->time);  // -1.000 if unknown
       photos_file << R"(, "w": )" << img->w << R"(, "h": )" << img->h
@@ -82,6 +116,9 @@ bool process_images(std::ofstream& photos_file, const fs::path& dir_path, Clip& 
     photos_file << "}\n";
     // img (and its pixels) is freed here, before the next photo.
   }
+  auto secs = [](Clock::duration d) { return std::chrono::duration<double>(d).count(); };
+  std::printf("%d photos: decode %.2f s, clip %.2f s, %d without score\n",
+              emb_row + no_score, secs(decode_time), secs(clip_time), no_score);
   return true;
 }
 

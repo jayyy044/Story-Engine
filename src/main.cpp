@@ -26,8 +26,12 @@ int main(int argc, char* argv[]) {
   auto photos_file = create_photo_tracker(photos_path);
   if (!photos_file) return 1;
 
+  fs::path embeddings_path = story_path / "embeddings.f32";
+  auto embeddings_file = create_embedding_file(embeddings_path);
+  if (!embeddings_file) return 1;
+
  
-  if (!process_images(*photos_file, target_path, clip)) return 1;
+  if (!process_images(*photos_file, *embeddings_file, target_path, clip)) return 1;
 
   return 0;
 }
