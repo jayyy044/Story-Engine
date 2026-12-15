@@ -1,0 +1,215 @@
+import SwiftUI
+
+/// Heading + one or two lines of plain explanation at the top of a step.
+struct StepHeader: View {
+    let title: String
+    let detail: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title).font(Theme.heading).tracking(-0.96).foregroundStyle(Theme.paper)
+            Text(detail).font(Theme.body).foregroundStyle(Theme.bone)
+                .lineSpacing(3).frame(maxWidth: 660, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+/// A step with nothing in it: an empty frame and a line of explanation.
+struct EmptyStep: View {
+    let title: String
+    let detail: String
+
+    var body: some View {
+        VStack(spacing: 18) {
+            Rectangle()
+                .strokeBorder(Theme.bone.opacity(0.6), style: StrokeStyle(lineWidth: 1, dash: [4, 4]))
+                .frame(width: 180, height: 120)
+            Text(title).font(Theme.heading).tracking(-0.96).foregroundStyle(Theme.paper)
+            Text(detail).font(Theme.body).foregroundStyle(Theme.bone).multilineTextAlignment(.center)
+                .frame(maxWidth: 520).fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+/// The bar under every step: what's decided so far, and where to go next.
+struct StepFooter<Primary: View>: View {
+    @Environment(AppState.self) private var state
+    let status: String
+    var back: (() -> Void)? = nil
+    @ViewBuilder let primary: () -> Primary
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Text(status).font(Theme.small).foregroundStyle(Theme.bone)
+            if let err = state.saveError {
+                Text(err).font(Theme.small).foregroundStyle(Theme.paper).lineLimit(2)
+            }
+            Spacer()
+            if let back { Button("Back", action: back).buttonStyle(QuietButton()) }
+            primary()
+        }
+        .padding(.horizontal, 28).padding(.vertical, 14)
+        .background(Theme.night)
+        .overlay(alignment: .top) { Rectangle().fill(Theme.rule).frame(height: 1) }
+    }
+}
+
+private func fmt(_ x: Double) -> String { String(format: "%.2f", x) }
+/// Rounded up, so "below 0.58" stays true for a photo scoring 0.5732.
+private func fmtUp(_ x: Double) -> String { String(format: "%.2f", (x * 100 - 1e-9).rounded(.up) / 100) }
+/// Rounded down, so "no photo scores below 0.57" stays true.
+private func fmtDown(_ x: Double) -> String { String(format: "%.2f", (x * 100 + 1e-9).rounded(.down) / 100) }
+
+private func leftOutStatus(_ here: Int, of count: Int, total: Int) -> String {
+    "Leaving out \(here) of \(count) here, \(total) in all"
+}
+
+// MARK: step 1
+
+struct FlaggedStep: View {
+    @Environment(AppState.self) private var state
+
+    var body: some View {
+        let review = state.review!
+        let flagged = review.flagged
+        VStack(spacing: 0) {
+            if flagged.isEmpty {
+                EmptyStep(title: "No weak photos",
+                          detail: "No photo scores below \(fmtDown(review.flagBelow)). A typical photo in this folder scores \(fmt(review.median)).")
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 24) {
+                        StepHeader(
+                            title: flagged.count == 1 ? "1 photo looks weaker than the rest" : "\(flagged.count) photos look weaker than the rest",
+                            detail: "They score below \(fmtUp(review.flagBelow)); a typical photo here scores \(fmt(review.median)). The score reads blur, noise and exposure, not taste. Leave out the ones you don't want. Nothing is deleted from your folder.")
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 250, maximum: 360), spacing: 18)],
+                                  alignment: .leading, spacing: 18) {
+                            ForEach(flagged, id: \.self) { f in Mount(file: f) }
+                        }
+                    }
+                    .padding(.horizontal, 28).padding(.vertical, 26)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            StepFooter(status: flagged.isEmpty ? "Nothing to review here"
+                       : leftOutStatus(flagged.filter(state.isLeftOut).count, of: flagged.count, total: state.left.count)) {
+                Button("Next: near-copies") { state.step = .groups }
+                    .buttonStyle(PrimaryButton()).keyboardShortcut(.defaultAction)
+            }
+        }
+    }
+}
+
+// MARK: step 2
+
+struct GroupsStep: View {
+    @Environment(AppState.self) private var state
+
+    var body: some View {
+        let groups = state.review!.groups
+        let inSets = groups.reduce(0) { $0 + $1.count }
+        VStack(spacing: 0) {
+            if groups.isEmpty {
+                EmptyStep(title: "No near-copies",
+                          detail: "No two photos in this folder are close enough to be the same shot.")
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 30) {
+                        StepHeader(
+                            title: groups.count == 1 ? "1 set of near-identical shots" : "\(groups.count) sets of near-identical shots",
+                            detail: "Bursts and repeats of the same moment, top score first. Keep the one you like, or keep them all.")
+                        ForEach(Array(groups.enumerated()), id: \.offset) { i, group in
+                            GroupRow(index: i, group: group)
+                        }
+                    }
+                    .padding(.horizontal, 28).padding(.vertical, 26)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            StepFooter(status: groups.isEmpty ? "Nothing to review here"
+                       : leftOutStatus(groups.joined().filter(state.isLeftOut).count, of: inSets, total: state.left.count),
+                       back: { state.step = .flagged }) {
+                Button("Next: summary") { state.step = .summary }
+                    .buttonStyle(PrimaryButton()).keyboardShortcut(.defaultAction)
+            }
+        }
+    }
+}
+
+private struct GroupRow: View {
+    @Environment(AppState.self) private var state
+    let index: Int
+    let group: [String]
+
+    var body: some View {
+        let top = state.top(in: group)
+        let kept = group.filter { !state.isLeftOut($0) }.count
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                Text("Set \(index + 1)").font(Theme.sans(17, 500))
+                    .foregroundStyle(Theme.paper)
+                Text(kept == group.count ? "\(group.count) shots, keeping all" : "\(group.count) shots, keeping \(kept)")
+                    .font(Theme.small).foregroundStyle(Theme.bone)
+                Spacer()
+                Button("Keep all") { state.keepAll(group) }
+                    .buttonStyle(QuietButton()).disabled(kept == group.count)
+                    .accessibilityLabel("Keep all in set \(index + 1)")
+                Button("Keep top score") { state.keepOnlyTop(group) }
+                    .buttonStyle(QuietButton()).disabled(state.isOnlyTopKept(group))
+                    .accessibilityLabel("Keep only the top score in set \(index + 1)")
+            }
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 210, maximum: 250), spacing: 14)],
+                      alignment: .leading, spacing: 14) {
+                ForEach(state.ordered(group), id: \.self) { f in
+                    var tags: [Tag] = []
+                    if f == top { tags.append(Tag(text: "Top score")) }
+                    if state.isWeak(f) { tags.append(Tag(text: "Weak", solid: false)) }
+                    return Mount(file: f, photoHeight: 160, tags: tags)
+                }
+            }
+        }
+    }
+}
+
+// MARK: step 3
+
+struct SummaryStep: View {
+    @Environment(AppState.self) private var state
+    /// The photos left out when this step opened. Fixed for the visit, so putting
+    /// one back doesn't slide a different photo under the pointer.
+    @State private var shown: [String] = []
+
+    var body: some View {
+        let total = state.scoredCount
+        let leftOut = state.left.count
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 24) {
+                    StepHeader(
+                        title: "Using \(total - leftOut) of \(total) photos",
+                        detail: leftOut == 0
+                            ? "You haven't left anything out. Your choices are saved as you go, and nothing is deleted from your folder."
+                            : "\(leftOut) left out. Your choices are saved as you go, and nothing is deleted from your folder. Changed your mind? Put a photo back.")
+                    if !shown.isEmpty {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 180, maximum: 220), spacing: 14)],
+                                  alignment: .leading, spacing: 14) {
+                            ForEach(shown, id: \.self) { f in Mount(file: f, photoHeight: 120, animateMarks: false) }
+                        }
+                    }
+                }
+                .padding(.horizontal, 28).padding(.vertical, 26)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            StepFooter(status: state.saveError == nil ? "Saved" : "Not saved", back: { state.step = .groups }) {
+                Button("Show in Finder") { state.showChoicesInFinder() }
+                    .buttonStyle(QuietButton())
+                    .help("The choices file, .story/choices.json, in your photo folder")
+                Button("Review another folder") { state.startOver() }
+                    .buttonStyle(PrimaryButton()).keyboardShortcut(.defaultAction)
+            }
+        }
+        .onAppear { shown = state.left.sorted() }
+    }
+}

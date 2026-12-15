@@ -1,0 +1,215 @@
+import AppKit
+import Observation
+
+/// Everything the window shows. One folder at a time. Choices are saved to
+/// .story/choices.json after every change, so nothing is lost by closing or switching.
+@MainActor @Observable
+final class AppState {
+    enum Phase: Equatable { case start, running, review, failed(String) }
+    enum Step: Int, CaseIterable, Identifiable {
+        case flagged, groups, summary
+        var id: Int { rawValue }
+        var title: String {
+            switch self {
+            case .flagged: "Weak photos"
+            case .groups: "Near-copies"
+            case .summary: "Summary"
+            }
+        }
+    }
+
+    var phase: Phase = .start
+    var step: Step = .flagged
+    var folder: URL?
+    var total = 0           // photos the engine will read
+    var read = 0            // photos read so far
+    var review: Review?
+    var photos: [String: PhotoInfo] = [:]
+    var left: Set<String> = []   // photos left out of the Story (never deleted)
+    var loupe: String?           // photo open in the loupe
+    var saveError: String?
+    var autosave = true          // off for snapshots, which must not write into the folder
+    weak var undo: UndoManager?
+    private var runTask: Task<Void, Never>?
+    private var runID = 0        // bumped by every scan/open/startOver; a finished run only applies if it still matches
+
+    // MARK: opening a folder
+
+    func chooseFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Choose"
+        panel.message = "Choose a folder of photos from one event."
+        if panel.runModal() == .OK, let url = panel.url { open(url) }
+    }
+
+    /// Shows the last review if the folder has one, else scans it.
+    func open(_ url: URL) {
+        loupe = nil                  // a drop or Open Folder while the loupe is open: its photo is not in the new folder
+        runTask?.cancel()
+        runTask = nil
+        runID += 1
+        folder = url
+        review = nil
+        photos = [:]
+        left = []
+        undo?.removeAllActions()
+        if FileManager.default.fileExists(atPath: StoryFiles.review(url).path), (try? load()) != nil { return }
+        scan()
+    }
+
+    /// Runs the engine on the folder, then shows its review.
+    func scan() {
+        guard let folder else { return }
+        runTask?.cancel()
+        runID += 1
+        let id = runID
+        total = StoryFiles.imageCount(folder)
+        guard total > 0 else {
+            phase = .failed("This folder has no JPEG, HEIC or PNG photos.")
+            return
+        }
+        read = 0
+        phase = .running
+        runTask = Task {
+            do {
+                try await Engine.run(folder: folder) { n in
+                    if self.runID == id { self.read = n }
+                }
+                guard runID == id else { return }
+                try Task.checkCancellation()   // Cancel pressed just as the engine finished: back to the last screen
+                try load()
+            } catch is CancellationError {
+                // Cancelled: go back to whatever was on screen before.
+                if runID == id { phase = review == nil ? .start : .review }
+            } catch let e as Engine.Failure {
+                if runID == id { phase = .failed(e.message) }
+            } catch {
+                if runID == id { phase = .failed(error.localizedDescription) }
+            }
+        }
+    }
+
+    func cancelScan() { runTask?.cancel() }
+
+    /// Reads review.json + photos.jsonl, and earlier choices if there are any.
+    func load() throws {
+        guard let folder else { return }
+        // Read everything first, then assign, so a failed read changes nothing.
+        let r = try StoryFiles.loadReview(folder)
+        let p = try StoryFiles.loadPhotos(folder)
+        let inReview = Set(r.flagged + r.groups.joined())
+        var l: Set<String> = []
+        switch StoryFiles.loadChoices(folder) {
+        case .some(.some(let c)): l = Set(c.removed).intersection(inReview)
+        case .some(.none): if autosave { StoryFiles.setAsideUnreadableChoices(folder) }
+        case .none: break
+        }
+        review = r
+        photos = p
+        left = l
+        step = .flagged
+        phase = .review
+        saveError = nil
+    }
+
+    func startOver() {
+        runTask?.cancel()
+        runTask = nil
+        runID += 1
+        phase = .start
+        folder = nil
+        review = nil
+        photos = [:]
+        left = []
+        saveError = nil
+        undo?.removeAllActions()
+    }
+
+    // MARK: decisions (each one undoable, each one saved)
+
+    func url(_ file: String) -> URL { folder!.appendingPathComponent(file) }
+    func score(_ file: String) -> Double? { photos[file]?.score }
+    func isLeftOut(_ file: String) -> Bool { left.contains(file) }
+    func isWeak(_ file: String) -> Bool { review?.flagged.contains(file) ?? false }
+
+    func toggle(_ file: String) {
+        change(left.contains(file) ? "Put Back" : "Leave Out") {
+            if left.contains(file) { left.remove(file) } else { left.insert(file) }
+        }
+    }
+
+    /// The highest-scoring photo of a set.
+    func top(in group: [String]) -> String? { group.max { (score($0) ?? 0) < (score($1) ?? 0) } }
+
+    /// A set's photos, top score first.
+    func ordered(_ group: [String]) -> [String] {
+        group.sorted { (score($0) ?? 0) > (score($1) ?? 0) }
+    }
+
+    func keepOnlyTop(_ group: [String]) {
+        guard let top = top(in: group) else { return }
+        change("Keep Top Score") {
+            for f in group where f != top { left.insert(f) }
+            left.remove(top)
+        }
+    }
+
+    func keepAll(_ group: [String]) {
+        change("Keep All") { left.subtract(group) }
+    }
+
+    func isOnlyTopKept(_ group: [String]) -> Bool {
+        guard let top = top(in: group) else { return false }
+        return !left.contains(top) && group.allSatisfy { $0 == top || left.contains($0) }
+    }
+
+    /// Photos that got a score: the ones that can go in a Story.
+    var scoredCount: Int { photos.values.filter { $0.score != nil }.count }
+
+    var currentChoices: Choices {
+        Choices(
+            flagged: (review?.flagged ?? []).map { .init(file: $0, removed: left.contains($0)) },
+            groups: (review?.groups ?? []).map { g in .init(files: g, removed: g.filter { left.contains($0) }) },
+            removed: left.sorted())
+    }
+
+    private func change(_ name: String, _ body: () -> Void) {
+        let before = left
+        body()
+        guard before != left else { return }
+        registerUndo(restoring: before, name)
+        save()
+    }
+
+    private func registerUndo(restoring set: Set<String>, _ name: String) {
+        guard let undo else { return }
+        let now = left
+        undo.registerUndo(withTarget: self) { state in
+            MainActor.assumeIsolated {
+                state.left = set
+                state.registerUndo(restoring: now, name)   // makes Redo work
+                state.save()
+            }
+        }
+        undo.setActionName(name)
+    }
+
+    func save() {
+        guard autosave, let folder, review != nil else { return }
+        do {
+            try StoryFiles.save(currentChoices, in: folder)
+            saveError = nil
+        } catch {
+            saveError = "Couldn't save your choices to \(StoryFiles.choices(folder).path): \(error.localizedDescription)"
+        }
+    }
+
+    func showChoicesInFinder() {
+        guard let folder else { return }
+        if !FileManager.default.fileExists(atPath: StoryFiles.choices(folder).path) { save() }
+        NSWorkspace.shared.activateFileViewerSelecting([StoryFiles.choices(folder)])
+    }
+}
