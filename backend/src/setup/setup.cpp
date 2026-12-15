@@ -77,7 +77,7 @@ static void write_photo_line(std::ofstream& photos_file, const std::string& file
                 << R"(, "make": ")" << json_escape(img->make)
                 << R"(", "model": ")" << json_escape(img->model) << R"(")";
   }
-  photos_file << "}\n";
+  photos_file << "}\n" << std::flush;  // flush per line so the app sees each photo as soon as it's scored
 }
 
 std::optional<std::vector<Scored>> process_images(std::ofstream& photos_file, std::ofstream& embedding_file, const fs::path& dir_path, Clip& model) {
