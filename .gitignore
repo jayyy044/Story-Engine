@@ -1,7 +1,10 @@
 build/
 .story/
-tools/.venv/
+backend/tools/.venv/
 *.dSYM
 __pycache__/
 .DS_Store
 models/
+.build/
+frontend/dist/
+docs/
