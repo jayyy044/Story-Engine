@@ -35,7 +35,7 @@ struct MarkerOverlay: View {
     }
 }
 
-/// A small tag on a mount: "Top score" (solid Electric, Paper text) or "Weak" (Signal, outlined).
+/// A small tag on a mount: "Top score" (solid Electric, Paper text) or "Flagged" (Signal, outlined).
 struct Tag: View {
     let text: String
     var solid = true
@@ -86,7 +86,7 @@ struct Mount: View {
             }
             HStack(spacing: 6) {
                 ForEach(Array(tags.enumerated()), id: \.offset) { $0.element }
-                if leftOut && tags.count < 2 {   // the cross and border already say it; keep the row on one line
+                if leftOut && tags.isEmpty {   // the cross and border already say it; with a tag beside it "Put back" wrapped
                     Text("Left out").font(Theme.edge).tracking(Theme.monoTracking).foregroundStyle(Theme.paper)
                 }
                 Spacer(minLength: 4)

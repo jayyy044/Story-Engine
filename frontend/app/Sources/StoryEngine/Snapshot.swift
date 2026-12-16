@@ -401,8 +401,8 @@ extension Snapshot {
             let p = ScanPlayer(total: lines.count, folder: dir)
             p.source = { dir.appendingPathComponent(sampleOf[$0] ?? $0) }
             p.geometry = ScanGeometry(layout: StartScreen.scale(content), D: scale)
-            let sc = lines.count == 150 ? bigScores : scores
-            p.pin(lines, read: n, step: step, fall: fall, review: review.map { ($0, sc) })
+            let sc = lines.count == 150 ? bigScores : scores      // as AppState.load: close calls flagged with the rest
+            p.pin(lines, read: n, step: step, fall: fall, review: review.map { ($0.flaggingCloseCalls(sc), sc) })
             state.player = p
             state.phase = .running
             let rep = renderView(RootView().environment(state).preferredColorScheme(.dark), size: size, scale: scale,
@@ -443,7 +443,7 @@ extension Snapshot {
                 p.arrive([line])
             }
             try? await Task.sleep(for: .milliseconds(R.end + R.exit))
-            p.finish(sampleReview, scores: scores)
+            p.finish(sampleReview.flaggingCloseCalls(scores), scores: scores)
         }
         spin(10) { p.settled.count >= 9 }
         let settledBefore = p.settled.count    // read at least 250 ms before the capture: their thumbnails have faded in
@@ -464,7 +464,7 @@ extension Snapshot {
         q.start()
         Task { @MainActor in
             for line in big { try? await Task.sleep(for: .milliseconds(60)); q.arrive([line]) }
-            q.finish(bigReview, scores: bigScores)
+            q.finish(bigReview.flaggingCloseCalls(bigScores), scores: bigScores)
         }
         spin(30) { q.ended }
         spin(1.0)
@@ -635,6 +635,28 @@ extension Snapshot {
         // the sample folder's real review: 3 of its 4 candidates (0.4893, 0.4903, 0.5048; not 0.5144)
         let scores = Dictionary(uniqueKeysWithValues: Snapshot.samples.map { ($0.file, $0.score!) })
         check(Snapshot.sampleReview, scores, ["burst-sunset-b.jpg", "city-night-01.jpg", "burst-sunset-a.jpg"], "the samples")
+        // AppState.load: close calls join the flagged list once; a photo left out earlier that the review no longer lists
+        // (a rescan moved it out of the close calls) stays flagged and left out; one no longer in the folder is dropped
+        MainActor.assumeIsolated {
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("afterimg-check-\(UUID().uuidString)")
+            let s = dir.appendingPathComponent(".story")
+            try! FileManager.default.createDirectory(at: s, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let lines = [("w.jpg", 0.3), ("c1.jpg", 0.41), ("x.jpg", 0.47), ("k.jpg", 0.6)]
+            try! (lines.map { "{\"file\": \"\($0.0)\", \"type\": \"jpg\", \"score\": \($0.1)}" }.joined(separator: "\n") + "\n")
+                .write(to: s.appendingPathComponent("photos.jsonl"), atomically: true, encoding: .utf8)
+            try! #"{"median": 0.5, "flag_below": 0.4, "flagged": ["w.jpg"], "groups": []}"#
+                .write(to: s.appendingPathComponent("review.json"), atomically: true, encoding: .utf8)
+            try! #"{"flagged": [], "groups": [], "removed": ["x.jpg", "gone.jpg"]}"#
+                .write(to: s.appendingPathComponent("choices.json"), atomically: true, encoding: .utf8)
+            let st = AppState()
+            st.autosave = false
+            st.folder = dir
+            do { try st.load(enter: false) } catch { bad += 1; print("FAIL load: \(error)") }
+            let f = st.review?.flagged ?? []
+            if f != ["w.jpg", "c1.jpg", "x.jpg"] { bad += 1; print("FAIL flagged at load: \(f)") }
+            if st.left != ["x.jpg"] { bad += 1; print("FAIL a left-out photo the review no longer lists lost its choice: \(st.left)") }
+        }
         print(bad == 0 ? "check-closecalls ok" : "check-closecalls: \(bad) failed")
         exit(bad == 0 ? 0 : 1)
     }

@@ -11,8 +11,8 @@ final class AppState {
         var id: Int { rawValue }
         var title: String {
             switch self {
-            case .flagged: "Weak photos"
-            case .groups: "Near-copies"
+            case .flagged: "Flagged photos"
+            case .groups: "Similar images"
             case .summary: "Summary"
             }
         }
@@ -121,15 +121,21 @@ final class AppState {
     func load(enter: Bool = true) throws {
         guard let folder else { return }
         // Read everything first, then assign, so a failed read changes nothing.
-        let r = try StoryFiles.loadReview(folder)
         let p = try StoryFiles.loadPhotos(folder)
-        let inReview = Set(r.flagged + r.groups.joined())
-        var l: Set<String> = []
+        var r = try StoryFiles.loadReview(folder).flaggingCloseCalls(p.compactMapValues(\.score))
+        var removed: Set<String> = []
         switch StoryFiles.loadChoices(folder) {
-        case .some(.some(let c)): l = Set(c.removed).intersection(inReview)
+        case .some(.some(let c)): removed = Set(c.removed)
         case .some(.none): if autosave { StoryFiles.setAsideUnreadableChoices(folder) }
         case .none: break
         }
+        // A photo left out earlier that this review no longer lists (a rescan moved it out of the close calls, or above
+        // the cut) stays flagged, so the choice stays visible and can be undone, not erased by the next save (audit).
+        let listed = Set(r.flagged + r.groups.joined())
+        let kept = removed.subtracting(listed).filter { p[$0] != nil }
+            .sorted { (p[$0]?.score ?? 0, $0) < (p[$1]?.score ?? 0, $1) }
+        if !kept.isEmpty { r = Review(median: r.median, flagBelow: r.flagBelow, flagged: r.flagged + kept, groups: r.groups) }
+        let l = removed.intersection(Set(r.flagged + r.groups.joined()))
         review = r
         photos = p
         left = l

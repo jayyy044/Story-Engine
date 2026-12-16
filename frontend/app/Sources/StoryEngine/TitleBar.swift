@@ -11,27 +11,43 @@ struct TitleBar: View {
     static let height: CGFloat = 40
     /// The row the content sits on, centred on the window's close/minimise/zoom buttons (a 28 pt system title bar).
     static let row: CGFloat = 28
+    /// Room under the row before the bar's hairline.
+    static let under: CGFloat = 4
 
     var body: some View {
         Row {
             HStack(spacing: 18) {
-                if state.phase == .review { ForEach(AppState.Step.allCases) { step($0) } }
+                if state.phase == .review {
+                    ForEach(AppState.Step.allCases) { s in
+                        if s.rawValue > 0 { Self.divider }
+                        step(s)
+                    }
+                }
             }
             .padding(.leading, Self.windowButtons)
             HStack(spacing: 0) {   // a view even when empty (a Group's children would be the layout's own)
                 if state.phase != .start, let folder = state.folder {
-                    Text(folder.lastPathComponent)
-                        .font(Theme.edge).tracking(Theme.monoTracking)
-                        .foregroundStyle(Theme.bone)
-                        .lineLimit(1).truncationMode(.middle)
-                        .help(folder.path)
+                    // "Folder: <name>" (the owner's ask, 2026-12-15) where it fits; else the name, whole, then truncated in
+                    // the middle given 80 pt or more; else nothing (a fixed "Folder: " ran into the steps at the minimum
+                    // width, and a name cut to "f…r" says nothing: audit)
+                    ViewThatFits(in: .horizontal) {
+                        Text("Folder: \(folder.lastPathComponent)").lineLimit(1)
+                        Text(folder.lastPathComponent).lineLimit(1)
+                        Text(folder.lastPathComponent).lineLimit(1).truncationMode(.middle).frame(idealWidth: 80)
+                        Color.clear.frame(width: 0, height: 0)
+                    }
+                    .help(folder.path)
                 }
             }
+            .font(Theme.edge).tracking(Theme.monoTracking)
+            .foregroundStyle(Theme.bone)
+            .accessibilityElement(children: .combine)
             HStack(spacing: 16) {
                 if state.phase == .review {
                     Button("Rescan") { state.scan() }
                         .buttonStyle(MonoButton())
                         .help("Score the photos again, for example after adding photos")
+                    Self.divider
                     Button("Other folder") { state.startOver() }
                         .buttonStyle(MonoButton())
                         .help("Review a different folder; your choices here stay saved")
@@ -40,8 +56,12 @@ struct TitleBar: View {
             .padding(.trailing, 56)
         }
         .frame(height: Self.row)
-        .frame(maxWidth: .infinity, minHeight: Self.height, maxHeight: Self.height, alignment: .top)
+        // the hairline closes the bar a little under the row (`under`), the row's items level with the window's buttons
+        // (the owner, 2026-12-15: centred, then "a bit more padding" below); the band below it, to `height`, stays Night
+        // (the layout under the bar is unchanged)
+        .padding(.bottom, Self.under)
         .overlay(alignment: .bottom) { Rectangle().fill(Theme.hair).frame(height: 1) }
+        .frame(maxWidth: .infinity, minHeight: Self.height, maxHeight: Self.height, alignment: .top)
     }
 
     /// Left, centre, right: the sides at their own widths, the centre centred on the window in what the wider side leaves
@@ -59,6 +79,9 @@ struct TitleBar: View {
             subviews[1].place(at: CGPoint(x: b.midX, y: b.midY), anchor: .center, proposal: ProposedViewSize(width: room, height: b.height))
         }
     }
+
+    /// Between the steps, and between Rescan and Other folder.
+    static var divider: some View { Rectangle().fill(Theme.rule).frame(width: 1, height: 12) }
 
     private func step(_ step: AppState.Step) -> some View {
         let current = state.step == step

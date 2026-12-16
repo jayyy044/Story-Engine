@@ -81,14 +81,14 @@ struct FlaggedStep: View {
         let flagged = review.flagged
         VStack(spacing: 0) {
             if flagged.isEmpty {
-                EmptyStep(title: "No weak photos",
-                          detail: "No photo scores below \(fmtDown(review.flagBelow)). A typical photo in this folder scores \(fmt(review.median)).")
+                EmptyStep(title: "No flagged photos",
+                          detail: "No photo scores below \(fmtDown(review.flagBelow)) or just above it. A typical photo in this folder scores \(fmt(review.median)).")
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 24) {
                         StepHeader(
-                            title: flagged.count == 1 ? "1 photo looks weaker than the rest" : "\(flagged.count) photos look weaker than the rest",
-                            detail: "They score below \(fmtUp(review.flagBelow)); a typical photo here scores \(fmt(review.median)). The score reads blur, noise and exposure, not taste. Leave out the ones you don't want. Nothing is deleted from your folder.")
+                            title: flagged.count == 1 ? "1 photo was flagged" : "\(flagged.count) photos were flagged",
+                            detail: "They score below \(fmtUp(review.flagBelow)), or just above it; a typical photo here scores \(fmt(review.median)). The score reads blur, noise and exposure, not taste. Leave out the ones you don't want. Nothing is deleted from your folder.")
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 250, maximum: 360), spacing: 18)],
                                   alignment: .leading, spacing: 18) {
                             ForEach(flagged, id: \.self) { f in Mount(file: f) }
@@ -100,7 +100,7 @@ struct FlaggedStep: View {
             }
             StepFooter(status: flagged.isEmpty ? "Nothing to review here"
                        : leftOutStatus(flagged.filter(state.isLeftOut).count, of: flagged.count, total: state.left.count)) {
-                Button("Next: near-copies") { state.step = .groups }
+                Button("Next: similar images") { state.step = .groups }
                     .buttonStyle(PrimaryButton()).keyboardShortcut(.defaultAction)
             }
         }
@@ -121,13 +121,13 @@ struct GroupsStep: View {
         let inSets = groups.reduce(0) { $0 + $1.count }
         VStack(spacing: 0) {
             if groups.isEmpty {
-                EmptyStep(title: "No near-copies",
+                EmptyStep(title: "No similar images",
                           detail: "No two photos in this folder are close enough to be the same shot.")
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 30) {
                         StepHeader(
-                            title: groups.count == 1 ? "1 set of near-identical shots" : "\(groups.count) sets of near-identical shots",
+                            title: groups.count == 1 ? "1 set of similar images" : "\(groups.count) sets of similar images",
                             detail: "Bursts and repeats of the same moment, top score first. Keep the one you like, or keep them all.")
                         ForEach(Array(groups.enumerated()), id: \.offset) { i, group in
                             GroupRow(index: i, group: group)
@@ -172,9 +172,10 @@ private struct GroupRow: View {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 210, maximum: 250), spacing: 14)],
                       alignment: .leading, spacing: 14) {
                 ForEach(state.ordered(group), id: \.self) { f in
+                    // one tag, so the row never wraps (two pushed Leave out onto a second line: audit); a flagged top score
+                    // shows Flagged: the set is ordered top score first, so the top one is still the first
                     var tags: [Tag] = []
-                    if f == top { tags.append(Tag(text: "Top score")) }
-                    if state.isWeak(f) { tags.append(Tag(text: "Weak", solid: false)) }
+                    if state.isWeak(f) { tags.append(Tag(text: "Flagged", solid: false)) } else if f == top { tags.append(Tag(text: "Top score")) }
                     return Mount(file: f, photoHeight: 160, tags: tags)
                 }
             }

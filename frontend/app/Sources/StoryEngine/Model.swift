@@ -18,6 +18,12 @@ struct Review: Decodable {
 extension Review {
     /// Close calls: unflagged photos scoring at least the cut and below cut + 0.08 x median, the 3 nearest above the cut
     /// (fewer if fewer qualify). Ties go by name, so the pick never depends on the order of `scores`.
+    /// This review with its close calls flagged too, after the photos under the cut (the owner, 2026-12-15: the ones just
+    /// above the cut are flagged and shown like the rest). Apply once: on its result closeCalls would find the next ones.
+    func flaggingCloseCalls(_ scores: [String: Double]) -> Review {
+        Review(median: median, flagBelow: flagBelow, flagged: flagged + closeCalls(scores), groups: groups)
+    }
+
     func closeCalls(_ scores: [String: Double]) -> [String] {
         let weak = Set(flagged), top = flagBelow + 0.08 * median
         return scores.filter { !weak.contains($0.key) && $0.value >= flagBelow && $0.value < top }
