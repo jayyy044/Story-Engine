@@ -31,7 +31,8 @@ struct RootView: View {
         .frame(minWidth: StartScreen.minWindow.width, minHeight: StartScreen.minWindow.height)
         .background(Theme.night)
         .ignoresSafeArea(.container, edges: .top)
-        .contentShape(Rectangle())
+        // no .contentShape(Rectangle()) here: on the whole window it took every click in the title bar's row (Rescan, Other
+        // folder, the steps), as a drag of the window (2026-12-15). Night's background takes the drops on empty areas.
         .onDrop(of: [.fileURL], delegate: WindowDrop(accepts: (state.phase == .start && !drop.dropped) || state.phase == .review,
                                                       drop: drop) { folder in Task { await opened(folder) } })
         .environment(drop)

@@ -155,7 +155,9 @@ final class AppState {
 
     // MARK: decisions (each one undoable, each one saved)
 
-    func url(_ file: String) -> URL { folder!.appendingPathComponent(file) }
+    /// A photo of the folder. Without one (Other folder has just cleared it, and a review view still on screen draws once
+    /// more before it goes: it crashed here, 2026-12-15) a path that loads nothing.
+    func url(_ file: String) -> URL { (folder ?? URL(fileURLWithPath: "/nonexistent")).appendingPathComponent(file) }
     func score(_ file: String) -> Double? { photos[file]?.score }
     func isLeftOut(_ file: String) -> Bool { left.contains(file) }
     func isWeak(_ file: String) -> Bool { review?.flagged.contains(file) ?? false }

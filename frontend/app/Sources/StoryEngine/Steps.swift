@@ -71,8 +71,13 @@ private func leftOutStatus(_ here: Int, of count: Int, total: Int) -> String {
 struct FlaggedStep: View {
     @Environment(AppState.self) private var state
 
+    // review is nil while this step slides out after Other folder (startOver clears it; the slide keeps the step on
+    // screen): draw nothing then, rather than crash (it did, 2026-12-15).
     var body: some View {
-        let review = state.review!
+        if let review = state.review { page(review) }
+    }
+
+    @ViewBuilder private func page(_ review: Review) -> some View {
         let flagged = review.flagged
         VStack(spacing: 0) {
             if flagged.isEmpty {
@@ -108,7 +113,11 @@ struct GroupsStep: View {
     @Environment(AppState.self) private var state
 
     var body: some View {
-        let groups = state.review!.groups
+        if let review = state.review { page(review) }     // nil during a change of folder (as FlaggedStep)
+    }
+
+    @ViewBuilder private func page(_ review: Review) -> some View {
+        let groups = review.groups
         let inSets = groups.reduce(0) { $0 + $1.count }
         VStack(spacing: 0) {
             if groups.isEmpty {
