@@ -46,7 +46,7 @@ enum ScanTiming {
     static let cell = 200, scroll = 420
     /// The ending: the strip's marks fade in; the summary line and Continue come in.
     static let marks = 200, summary = 260
-    /// Continue slides into the weak-photo step.
+    /// Continue slides into the first step, Similar images.
     static let toReview = 560
     /// `--demo-scan` plays a recorded run at the real engine's pace as measured for the sim (scan-sim.html MEAS): model load,
     /// first photo, each later photo (the 42 measured intervals, in a fixed order), a SKIP line, last photo to review.json, exit.
@@ -580,11 +580,10 @@ struct ScanScreen: View {
             }
             Spacer(minLength: 0)
             if p.ended {
-                Button("Continue") {
+                ContinueButton(s: s) {
                     withAnimation(reduceMotion ? .easeOut(duration: 0.2)
                                   : .timingCurve(0.76, 0, 0.24, 1, duration: Double(ScanTiming.toReview) / 1000)) { state.continueToReview() }
                 }
-                .buttonStyle(PrimaryButton()).keyboardShortcut(.return, modifiers: .command)
                 .transition(enter)
             }
         }
@@ -846,5 +845,41 @@ private struct ScanCard: View {
             Rectangle().strokeBorder(Theme.bone)
         }
         .compositingGroup()      // the window tilts as one card
+    }
+}
+
+/// Continue, built as the start screen's CTA (Screens.swift `cta`): an Electric slab, the label and a ⌘↵ keycap. On hover
+/// the lit face (Paper, Electric text) wipes in from the side, the CTA's curve on a drag (the owner, 2026-12-15: "mimic the
+/// first button").
+private struct ContinueButton: View {
+    let s: CGFloat
+    let action: () -> Void
+    @State private var lit = false
+    var body: some View {
+        Button(action: action) {
+            face(ink: false)
+                .overlay {
+                    face(ink: true)
+                        .mask { GeometryReader { g in Rectangle().offset(x: lit ? 0 : g.size.width) } }
+                        .animation(.timingCurve(0.19, 1, 0.22, 1, duration: 0.28), value: lit)
+                }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { lit = $0 }
+        .keyboardShortcut(.return, modifiers: .command)
+        .accessibilityLabel("Continue")
+    }
+    private func face(ink: Bool) -> some View {
+        let fg = ink ? Theme.electric : Theme.paper
+        return HStack(spacing: (22 * s).rounded()) {
+            Text("Continue").font(Theme.sans(15 * s, 500)).tracking(-0.075 * s)
+            Keycap(color: fg, layout: s, keys: "\u{2318}\u{21B5}")
+                .overlay(Rectangle().strokeBorder(fg.opacity(0.5)))
+        }
+        .foregroundStyle(fg)
+        .padding(.leading, (20 * s).rounded()).padding(.trailing, (14 * s).rounded())
+        .frame(height: (48 * s).rounded())
+        .background(Rectangle().fill(ink ? Theme.paper : Theme.electric))
     }
 }

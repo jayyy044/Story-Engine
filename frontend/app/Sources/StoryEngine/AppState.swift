@@ -6,8 +6,10 @@ import Observation
 @MainActor @Observable
 final class AppState {
     enum Phase: Equatable { case start, running, review, failed(String) }
+    /// Similar images first, then flagged photos (the owner, 2026-12-15: a photo both a near-copy and flagged was reviewed
+    /// twice; left out in its set, it is off the Flagged page). The title bar numbers the steps by this order.
     enum Step: Int, CaseIterable, Identifiable {
-        case flagged, groups, summary
+        case groups, flagged, summary
         var id: Int { rawValue }
         var title: String {
             switch self {
@@ -19,7 +21,17 @@ final class AppState {
     }
 
     var phase: Phase = .start
-    var step: Step = .flagged
+    var step: Step = .groups {
+        // made on arriving from Similar images, or the first time in a review; not from `left` as it changes (Leave out / Put
+        // back on the page never adds or drops a card), and not again on coming back from Summary or clicking its own tab: a
+        // set's photo left out on this page stays here, where it can be put back (it vanished as "left out in its set": audit)
+        didSet {
+            if step == .flagged, oldValue == .groups || !flaggedMade { flaggedShown = flaggedToReview(); flaggedMade = true }
+        }
+    }
+    /// The Flagged step's photos, fixed while it is open (set by `step`).
+    private(set) var flaggedShown: [String] = []
+    private var flaggedMade = false     // flaggedShown is this review's (load resets it)
     var folder: URL?
     var total = 0           // photos the engine will read
     var player: ScanPlayer? // the scan screen's playback, while a scan runs and until its ending has slid away
@@ -106,9 +118,9 @@ final class AppState {
         }
     }
 
-    /// The scan's Continue: into the weak-photo step. The player goes once the screen has slid away.
+    /// The scan's Continue: into the first step. The player goes once the screen has slid away.
     func continueToReview() {
-        step = .flagged
+        step = .groups
         phase = .review
         let p = player
         Task {
@@ -139,7 +151,8 @@ final class AppState {
         review = r
         photos = p
         left = l
-        step = .flagged
+        flaggedMade = false
+        step = .groups
         if enter { phase = .review }
         saveError = nil
     }
@@ -167,6 +180,13 @@ final class AppState {
     func score(_ file: String) -> Double? { photos[file]?.score }
     func isLeftOut(_ file: String) -> Bool { left.contains(file) }
     func isWeak(_ file: String) -> Bool { review?.flagged.contains(file) ?? false }
+
+    /// Flagged photos not already left out in a set of similar images. Only set members are skipped: a flagged photo with no
+    /// set left out on the Flagged page stays there on coming back, with its mark, so it can be put back where it was decided.
+    func flaggedToReview() -> [String] {
+        let inSets = Set((review?.groups ?? []).joined())
+        return (review?.flagged ?? []).filter { !(inSets.contains($0) && left.contains($0)) }
+    }
 
     func toggle(_ file: String) {
         change(left.contains(file) ? "Put Back" : "Leave Out") {

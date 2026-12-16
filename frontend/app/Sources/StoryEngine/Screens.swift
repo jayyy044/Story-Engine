@@ -12,7 +12,7 @@ struct RootView: View {
     @State private var drop = DropState()
 
     var body: some View {
-        // the scan's Continue slides the scan screen out and the weak-photo step in (an animated change only: ScanScreen)
+        // the scan's Continue slides the scan screen out and the first step in (an animated change only: ScanScreen)
         let slide: AnyTransition = reduceMotion ? .opacity : .push(from: .trailing)
         VStack(spacing: 0) {
             TitleBar()
@@ -22,8 +22,8 @@ struct RootView: View {
             case .failed(let message): FailedScreen(message: message)
             case .review:
                 switch state.step {
-                case .flagged: FlaggedStep().transition(slide)
-                case .groups: GroupsStep()
+                case .groups: GroupsStep().transition(slide)
+                case .flagged: FlaggedStep()
                 case .summary: SummaryStep()
                 }
             }
@@ -248,6 +248,7 @@ struct StartScreen: View {
 struct Keycap: View {
     let color: Color
     var layout: CGFloat = 1
+    var keys = "\u{2318}O"   // two glyphs Departure Mono has (⌘↵ for Continue: it has ↵, not ↩)
     static func step(_ s: CGFloat) -> CGFloat { s >= 1.5 ? 1.5 : 1 }
     static func size(_ s: CGFloat) -> CGSize { CGSize(width: 46 * step(s), height: 34 * step(s)) }
     var body: some View {
@@ -257,7 +258,7 @@ struct Keycap: View {
             ctx.withCGContext { cg in
                 cg.setShouldSmoothFonts(false)
                 let font = CTFontCreateWithName("DepartureMono-Regular" as CFString, 22 * k, nil)
-                let line = CTLineCreateWithAttributedString(NSAttributedString(string: "\u{2318}O", attributes: [
+                let line = CTLineCreateWithAttributedString(NSAttributedString(string: keys, attributes: [
                     .font: font, .kern: 2 * k, NSAttributedString.Key(kCTForegroundColorAttributeName as String): fill]))
                 let ink = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)   // y up, from the baseline origin
                 cg.textMatrix = CGAffineTransform(scaleX: 1, y: -1)               // the context is flipped (y down)

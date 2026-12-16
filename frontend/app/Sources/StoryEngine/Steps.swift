@@ -68,52 +68,13 @@ private func leftOutStatus(_ here: Int, of count: Int, total: Int) -> String {
 
 // MARK: step 1
 
-struct FlaggedStep: View {
+struct GroupsStep: View {
     @Environment(AppState.self) private var state
 
     // review is nil while this step slides out after Other folder (startOver clears it; the slide keeps the step on
     // screen): draw nothing then, rather than crash (it did, 2026-12-15).
     var body: some View {
         if let review = state.review { page(review) }
-    }
-
-    @ViewBuilder private func page(_ review: Review) -> some View {
-        let flagged = review.flagged
-        VStack(spacing: 0) {
-            if flagged.isEmpty {
-                EmptyStep(title: "No flagged photos",
-                          detail: "No photo scores below \(fmtDown(review.flagBelow)) or just above it. A typical photo in this folder scores \(fmt(review.median)).")
-            } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 24) {
-                        StepHeader(
-                            title: flagged.count == 1 ? "1 photo was flagged" : "\(flagged.count) photos were flagged",
-                            detail: "They score below \(fmtUp(review.flagBelow)), or just above it; a typical photo here scores \(fmt(review.median)). The score reads blur, noise and exposure, not taste. Leave out the ones you don't want. Nothing is deleted from your folder.")
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 250, maximum: 360), spacing: 18)],
-                                  alignment: .leading, spacing: 18) {
-                            ForEach(flagged, id: \.self) { f in Mount(file: f) }
-                        }
-                    }
-                    .padding(.horizontal, 28).padding(.vertical, 26)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-            }
-            StepFooter(status: flagged.isEmpty ? "Nothing to review here"
-                       : leftOutStatus(flagged.filter(state.isLeftOut).count, of: flagged.count, total: state.left.count)) {
-                Button("Next: similar images") { state.step = .groups }
-                    .buttonStyle(PrimaryButton()).keyboardShortcut(.defaultAction)
-            }
-        }
-    }
-}
-
-// MARK: step 2
-
-struct GroupsStep: View {
-    @Environment(AppState.self) private var state
-
-    var body: some View {
-        if let review = state.review { page(review) }     // nil during a change of folder (as FlaggedStep)
     }
 
     @ViewBuilder private func page(_ review: Review) -> some View {
@@ -138,9 +99,8 @@ struct GroupsStep: View {
                 }
             }
             StepFooter(status: groups.isEmpty ? "Nothing to review here"
-                       : leftOutStatus(groups.joined().filter(state.isLeftOut).count, of: inSets, total: state.left.count),
-                       back: { state.step = .flagged }) {
-                Button("Next: summary") { state.step = .summary }
+                       : leftOutStatus(groups.joined().filter(state.isLeftOut).count, of: inSets, total: state.left.count)) {
+                Button("Next: flagged photos") { state.step = .flagged }
                     .buttonStyle(PrimaryButton()).keyboardShortcut(.defaultAction)
             }
         }
@@ -183,6 +143,59 @@ private struct GroupRow: View {
     }
 }
 
+// MARK: step 2
+
+struct FlaggedStep: View {
+    @Environment(AppState.self) private var state
+
+    var body: some View {
+        if let review = state.review { page(review) }     // nil during a change of folder (as GroupsStep)
+    }
+
+    /// The flagged photos not already left out in their set (AppState.flaggedShown, fixed while the step is open); the
+    /// header still counts every flagged photo and says how many it skips.
+    @ViewBuilder private func page(_ review: Review) -> some View {
+        let all = review.flagged.count
+        let flagged = state.flaggedShown
+        let skipped = all - flagged.count
+        VStack(spacing: 0) {
+            if all == 0 {
+                EmptyStep(title: "No flagged photos",
+                          detail: "No photo scores below \(fmtDown(review.flagBelow)) or just above it. A typical photo in this folder scores \(fmt(review.median)).")
+            } else if flagged.isEmpty {
+                EmptyStep(title: "No flagged photos left to review",
+                          detail: (all == 1 ? "The flagged photo was already left out in its set"
+                                   : all == 2 ? "Both flagged photos were already left out in their sets"
+                                   : "All \(all) flagged photos were already left out in their sets")
+                          + " of similar images. Nothing is deleted from your folder.")
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 24) {
+                        StepHeader(
+                            title: all == 1 ? "1 photo was flagged" : "\(all) photos were flagged",
+                            detail: (all == 1 ? "It scores" : "They score") + " below \(fmtUp(review.flagBelow)), or just above it; a typical photo here scores \(fmt(review.median)). The score reads blur, noise and exposure, not taste. "
+                                + (skipped == 0 ? "" : skipped == 1 ? "1 was already left out in its set of similar images, so it isn't shown here. "
+                                   : "\(skipped) were already left out in their sets of similar images, so they aren't shown here. ")
+                                + "Leave out the ones you don't want. Nothing is deleted from your folder.")
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 250, maximum: 360), spacing: 18)],
+                                  alignment: .leading, spacing: 18) {
+                            ForEach(flagged, id: \.self) { f in Mount(file: f) }
+                        }
+                    }
+                    .padding(.horizontal, 28).padding(.vertical, 26)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            StepFooter(status: flagged.isEmpty ? "Nothing to review here"
+                       : leftOutStatus(flagged.filter(state.isLeftOut).count, of: flagged.count, total: state.left.count),
+                       back: { state.step = .groups }) {
+                Button("Next: summary") { state.step = .summary }
+                    .buttonStyle(PrimaryButton()).keyboardShortcut(.defaultAction)
+            }
+        }
+    }
+}
+
 // MARK: step 3
 
 struct SummaryStep: View {
@@ -212,7 +225,7 @@ struct SummaryStep: View {
                 .padding(.horizontal, 28).padding(.vertical, 26)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            StepFooter(status: state.saveError == nil ? "Saved" : "Not saved", back: { state.step = .groups }) {
+            StepFooter(status: state.saveError == nil ? "Saved" : "Not saved", back: { state.step = .flagged }) {
                 Button("Show in Finder") { state.showChoicesInFinder() }
                     .buttonStyle(QuietButton())
                     .help("The choices file, .story/choices.json, in your photo folder")

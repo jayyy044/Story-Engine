@@ -37,18 +37,18 @@ enum Snapshot {
                     .background(Theme.night).environment(state).environment(DropState()).preferredColorScheme(.dark),
                    size: size, to: out.appendingPathComponent("1b-start-drag.png"))
         render(state, "2-running") { state.phase = .running; state.total = 53; state.player = ScanPlayer(total: 53, folder: folder) }
-        render(state, "3-weak") {
-            state.phase = .review; state.step = .flagged
-            for f in review.flagged.prefix(2) { state.left.insert(f) }
-        }
-        render(state, "4-near-copies") {
-            state.step = .groups
+        render(state, "3-near-copies") {
+            state.phase = .review; state.step = .groups
             if let biggest = review.groups.max(by: { $0.count < $1.count }) { state.keepOnlyTop(biggest) }
+        }
+        render(state, "4-weak") {      // entered after the set choice: a flagged photo left out in its set is not shown
+            state.step = .flagged
+            for f in state.flaggedShown.prefix(2) { state.left.insert(f) }
         }
         render(state, "5-summary") { state.step = .summary }
         // the scan and the review steps at the smallest window
-        for (name, setup) in [("2-running", { state.phase = .running }), ("3-weak", { state.phase = .review; state.step = .flagged }),
-                              ("4-near-copies", { state.step = .groups }), ("5-summary", { state.step = .summary })] {
+        for (name, setup) in [("2-running", { state.phase = .running }), ("3-near-copies", { state.phase = .review; state.step = .groups }),
+                              ("4-weak", { state.step = .flagged }), ("5-summary", { state.step = .summary })] {
             setup()
             renderView(RootView().environment(state).preferredColorScheme(.dark), size: StartScreen.minWindow,
                        to: out.appendingPathComponent("\(name)-min.png"))
@@ -66,8 +66,16 @@ enum Snapshot {
         }
         // Empty states: a folder with nothing weak and no near-copies.
         state.review = Review(median: review.median, flagBelow: review.flagBelow, flagged: [], groups: [])
-        render(state, "9-empty-weak") { state.step = .flagged }
-        render(state, "10-empty-near-copies") { state.step = .groups }
+        render(state, "9-empty-near-copies") { state.step = .groups }
+        render(state, "10-empty-weak") { state.step = .flagged }
+        // every flagged photo already left out in its set: the Flagged step has nothing left to show
+        render(state, "11-weak-all-in-sets") {
+            state.step = .groups
+            let inSets = review.groups.map { $0.min { (state.score($0) ?? 0) < (state.score($1) ?? 0) }! }
+            state.review = Review(median: review.median, flagBelow: review.flagBelow, flagged: inSets, groups: review.groups)
+            state.left = Set(inSets)
+            state.step = .flagged
+        }
 
         print("snapshots written to \(out.path)")
 
@@ -658,6 +666,79 @@ extension Snapshot {
             if st.left != ["x.jpg"] { bad += 1; print("FAIL a left-out photo the review no longer lists lost its choice: \(st.left)") }
         }
         print(bad == 0 ? "check-closecalls ok" : "check-closecalls: \(bad) failed")
+        exit(bad == 0 ? 0 : 1)
+    }
+
+    /// `StoryEngine --check-choices`: in a temp folder of 2 sets of similar images, one with a flagged photo, the photo kept in
+    /// each set and a flagged photo left out reach .story/choices.json by the autosave (no save called here), and read back the
+    /// same; the Flagged step skips the flagged photo left out in its set, and its list holds while photos change on it.
+    /// Prints the choices.json. Exits non-zero on a failure.
+    @MainActor static func checkChoices() {
+        var bad = 0
+        func check(_ ok: Bool, _ what: String) { if !ok { bad += 1; print("FAIL", what) } }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("afterimg-choices-\(UUID().uuidString)")
+        let s = dir.appendingPathComponent(".story")
+        try! FileManager.default.createDirectory(at: s, withIntermediateDirectories: true)
+        // set 1's top score is in the middle of its list, so "the first one" can't pass for "the top one"; no score is a close call
+        let lines = [("blur.jpg", 0.2), ("s1-b.jpg", 0.62), ("s1-top.jpg", 0.81), ("s1-weak.jpg", 0.31), ("s2-a.jpg", 0.7),
+                     ("s2-b.jpg", 0.66), ("solo.jpg", 0.75)]
+        try! (lines.map { "{\"file\": \"\($0.0)\", \"type\": \"JPEG\", \"score\": \($0.1)}" }.joined(separator: "\n") + "\n")
+            .write(to: s.appendingPathComponent("photos.jsonl"), atomically: true, encoding: .utf8)
+        let sets = [["s1-b.jpg", "s1-top.jpg", "s1-weak.jpg"], ["s2-a.jpg", "s2-b.jpg"]]
+        try! #"{"median": 0.62, "flag_below": 0.4, "flagged": ["blur.jpg", "s1-weak.jpg"], "groups": [["s1-b.jpg", "s1-top.jpg", "s1-weak.jpg"], ["s2-a.jpg", "s2-b.jpg"]]}"#
+            .write(to: s.appendingPathComponent("review.json"), atomically: true, encoding: .utf8)
+
+        let st = AppState()
+        st.autosave = true      // the window's default: every choice is saved as it is made
+        st.folder = dir
+        do { try st.load() } catch { check(false, "load: \(error)") }
+        check(AppState.Step.allCases.map(\.title) == ["Similar images", "Flagged photos", "Summary"],
+              "step order \(AppState.Step.allCases.map(\.title))")
+        check(st.step == .groups, "load lands on \(st.step), want Similar images")
+        check(st.review?.groups == sets, "sets at load: \(st.review?.groups ?? [])")
+        st.keepOnlyTop(sets[0])                     // Similar images: Keep top score on set 1
+        st.step = .flagged                          // Next: flagged photos
+        check(st.flaggedShown == ["blur.jpg"], "the Flagged step shows \(st.flaggedShown), want [blur.jpg] (s1-weak.jpg was left out in its set)")
+        st.toggle("blur.jpg")                       // Leave out, on the Flagged step
+        st.toggle("s1-weak.jpg")                    // put back from elsewhere (an Undo of set 1's choice): no card appears
+        check(st.flaggedShown == ["blur.jpg"], "the Flagged step's list changed while it was open: \(st.flaggedShown)")
+        st.toggle("s1-weak.jpg")
+        check(st.saveError == nil, "save: \(st.saveError ?? "")")
+
+        let text = (try? String(contentsOf: StoryFiles.choices(dir), encoding: .utf8)) ?? ""
+        if let c = try? JSONDecoder().decode(Choices.self, from: Data(text.utf8)) {
+            check(c.groups.map(\.files) == sets, "groups[].files \(c.groups.map(\.files))")
+            let kept = c.groups.map { g in g.files.filter { !g.removed.contains($0) } }
+            check(kept == [["s1-top.jpg"], ["s2-a.jpg", "s2-b.jpg"]], "kept per set \(kept), want set 1's top score only and all of set 2")
+            check(c.groups.map(\.removed) == [["s1-b.jpg", "s1-weak.jpg"], []], "groups[].removed \(c.groups.map(\.removed))")
+            check(c.flagged == [.init(file: "blur.jpg", removed: true), .init(file: "s1-weak.jpg", removed: true)], "flagged \(c.flagged)")
+            check(c.removed == ["blur.jpg", "s1-b.jpg", "s1-weak.jpg"], "removed \(c.removed)")
+        } else { check(false, "no readable choices.json at \(StoryFiles.choices(dir).path)") }
+
+        // the folder opened again: the same choices come back, and the Flagged step still skips only the set's photo
+        let again = AppState()
+        again.folder = dir
+        do { try again.load() } catch { check(false, "reload: \(error)") }
+        check(again.left == st.left, "reopened with \(again.left.sorted()), want \(st.left.sorted())")
+        again.step = .flagged
+        check(again.flaggedShown == ["blur.jpg"], "reopened, the Flagged step shows \(again.flaggedShown), want [blur.jpg]")
+        // a set's photo left out on the Flagged page stays there after Summary and Back, and a click on its own tab (audit)
+        again.step = .groups
+        again.keepAll(sets[0])                      // set 1 kept whole: s1-weak is reviewed on the Flagged page
+        again.step = .flagged
+        check(Set(again.flaggedShown) == ["blur.jpg", "s1-weak.jpg"], "after Keep all, the Flagged step shows \(again.flaggedShown)")
+        again.toggle("s1-weak.jpg")                 // Leave out, on the Flagged page
+        again.step = .summary
+        again.step = .flagged                       // Back
+        again.step = .flagged                       // its tab, clicked while open
+        check(Set(again.flaggedShown) == ["blur.jpg", "s1-weak.jpg"],
+              "a photo left out on the Flagged page vanished after Summary and Back: \(again.flaggedShown)")
+        again.continueToReview()                    // the scan's Continue (and so a Rescan's) lands on step 1
+        check(again.step == .groups, "Continue lands on \(again.step), want Similar images")
+        try? FileManager.default.removeItem(at: dir)
+
+        print(text)
+        print(bad == 0 ? "check-choices ok" : "check-choices: \(bad) failed")
         exit(bad == 0 ? 0 : 1)
     }
 }
