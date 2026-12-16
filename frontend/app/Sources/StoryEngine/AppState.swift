@@ -27,10 +27,14 @@ final class AppState {
         // set's photo left out on this page stays here, where it can be put back (it vanished as "left out in its set": audit)
         didSet {
             if step == .flagged, oldValue == .groups || !flaggedMade { flaggedShown = flaggedToReview(); flaggedMade = true }
+            if step == .summary, oldValue != .summary { summaryShown = left.sorted() }
         }
     }
     /// The Flagged step's photos, fixed while it is open (set by `step`).
     private(set) var flaggedShown: [String] = []
+    /// The Summary step's photos: those left out when it opened, fixed for the visit, so putting one back doesn't slide a
+    /// different photo under the pointer (set by `step`; here, not in the step, so the loupe can go through them).
+    private(set) var summaryShown: [String] = []
     private var flaggedMade = false     // flaggedShown is this review's (load resets it)
     var folder: URL?
     var total = 0           // photos the engine will read
@@ -41,7 +45,16 @@ final class AppState {
     var review: Review?
     var photos: [String: PhotoInfo] = [:]
     var left: Set<String> = []   // photos left out of the Story (never deleted)
-    var loupe: String?           // photo open in the loupe
+    /// Sets of similar images the person has decided (the owner, 2026-12-16: "Keep all shouldn't be standard, it should be
+    /// something the user clicks"). Nothing is left out of an undecided set, but neither of its buttons shows as chosen.
+    var decided: Set<[String]> = []
+    var loupe: String? {         // photo open in the loupe
+        didSet { if loupe != oldValue { loupeScale = 1; loupePan = .zero } }   // every photo opens at fit (the owner, 2026-12-16)
+    }
+    /// The loupe's zoom: magnification over fit (1) and pan in points. Here rather than in the view so --check-loupe can see
+    /// it reset when the photo changes.
+    var loupeScale: CGFloat = 1
+    var loupePan: CGSize = .zero
     var saveError: String?
     var autosave = true          // off for snapshots, which must not write into the folder
     weak var undo: UndoManager?
@@ -74,6 +87,7 @@ final class AppState {
         review = nil
         photos = [:]
         left = []
+        decided = []
         undo?.removeAllActions()
         if StoryFiles.finished(url), (try? load()) != nil { return }
         scan()
@@ -136,8 +150,11 @@ final class AppState {
         let p = try StoryFiles.loadPhotos(folder)
         var r = try StoryFiles.loadReview(folder).flaggingCloseCalls(p.compactMapValues(\.score))
         var removed: Set<String> = []
+        var decidedSets: Set<Set<String>> = []   // by members, so a set listed in another order is still the same set
         switch StoryFiles.loadChoices(folder) {
-        case .some(.some(let c)): removed = Set(c.removed)
+        case .some(.some(let c)):
+            removed = Set(c.removed)
+            decidedSets = Set(c.groups.filter(\.decided).map { Set($0.files) })
         case .some(.none): if autosave { StoryFiles.setAsideUnreadableChoices(folder) }
         case .none: break
         }
@@ -151,6 +168,9 @@ final class AppState {
         review = r
         photos = p
         left = l
+        // a set a rescan changed starts undecided again, unless one of its photos is left out: that was a choice (an old
+        // choices.json has no `decided`; audit)
+        decided = Set(r.groups.filter { decidedSets.contains(Set($0)) || !l.isDisjoint(with: $0) })
         flaggedMade = false
         step = .groups
         if enter { phase = .review }
@@ -168,6 +188,7 @@ final class AppState {
         review = nil
         photos = [:]
         left = []
+        decided = []
         saveError = nil
         undo?.removeAllActions()
     }
@@ -188,11 +209,36 @@ final class AppState {
         return (review?.flagged ?? []).filter { !(inSets.contains($0) && left.contains($0)) }
     }
 
+    /// Leave out or put back one photo. A photo of a set of similar images decides its set (the owner, 2026-12-16).
     func toggle(_ file: String) {
         change(left.contains(file) ? "Put Back" : "Leave Out") {
             if left.contains(file) { left.remove(file) } else { left.insert(file) }
+            for g in review?.groups ?? [] where g.contains(file) { decided.insert(g) }
         }
     }
+
+    func isDecided(_ group: [String]) -> Bool { decided.contains(group) }
+
+    // MARK: the loupe
+
+    /// The photos of the page the loupe was opened from, in the page's order: its arrows and the arrow keys go through them
+    /// (the owner, 2026-12-16). The page can't change under the loupe, and each list holds while photos change on it.
+    var loupeOrder: [String] {
+        switch step {
+        case .groups: (review?.groups ?? []).flatMap(ordered)   // set after set, each top score first, as GroupRow
+        case .flagged: flaggedShown
+        case .summary: summaryShown
+        }
+    }
+
+    /// The photo `by` places from the loupe's, in loupeOrder; nil past either end (it stops there, no wrap).
+    func loupeNeighbour(_ by: Int) -> String? {
+        let order = loupeOrder
+        guard let f = loupe, let i = order.firstIndex(of: f), order.indices.contains(i + by) else { return nil }
+        return order[i + by]
+    }
+
+    func loupeGo(_ by: Int) { if let f = loupeNeighbour(by) { loupe = f } }
 
     /// The highest-scoring photo of a set.
     func top(in group: [String]) -> String? { group.max { (score($0) ?? 0) < (score($1) ?? 0) } }
@@ -207,11 +253,15 @@ final class AppState {
         change("Keep Top Score") {
             for f in group where f != top { left.insert(f) }
             left.remove(top)
+            decided.insert(group)
         }
     }
 
     func keepAll(_ group: [String]) {
-        change("Keep All") { left.subtract(group) }
+        change("Keep All") {   // on an undecided set it changes no photo, only the decision: saved and undoable all the same
+            left.subtract(group)
+            decided.insert(group)
+        }
     }
 
     func isOnlyTopKept(_ group: [String]) -> Bool {
@@ -225,24 +275,25 @@ final class AppState {
     var currentChoices: Choices {
         Choices(
             flagged: (review?.flagged ?? []).map { .init(file: $0, removed: left.contains($0)) },
-            groups: (review?.groups ?? []).map { g in .init(files: g, removed: g.filter { left.contains($0) }) },
+            groups: (review?.groups ?? []).map { g in .init(files: g, removed: g.filter { left.contains($0) }, decided: decided.contains(g)) },
             removed: left.sorted())
     }
 
+    /// A choice: what's left out and which sets are decided, undone together.
     private func change(_ name: String, _ body: () -> Void) {
-        let before = left
+        let before = (left, decided)
         body()
-        guard before != left else { return }
+        guard before != (left, decided) else { return }
         registerUndo(restoring: before, name)
         save()
     }
 
-    private func registerUndo(restoring set: Set<String>, _ name: String) {
+    private func registerUndo(restoring set: (Set<String>, Set<[String]>), _ name: String) {
         guard let undo else { return }
-        let now = left
+        let now = (left, decided)
         undo.registerUndo(withTarget: self) { state in
             MainActor.assumeIsolated {
-                state.left = set
+                (state.left, state.decided) = set
                 state.registerUndo(restoring: now, name)   // makes Redo work
                 state.save()
             }

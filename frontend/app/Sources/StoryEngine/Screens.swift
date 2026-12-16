@@ -29,16 +29,21 @@ struct RootView: View {
             }
         }
         .frame(minWidth: StartScreen.minWindow.width, minHeight: StartScreen.minWindow.height)
+        // the page under the loupe takes no clicks, no keys (its Return buttons) and no VoiceOver
+        .disabled(state.loupe != nil)
+        .accessibilityHidden(state.loupe != nil)
         .background(Theme.night)
+        .overlay {
+            ZStack { if let f = state.loupe { Loupe(file: f).transition(.opacity) } }
+                .animation(.easeOut(duration: 0.15), value: state.loupe == nil)   // a fade, not a slide: fine under Reduce Motion
+        }
+        .scrollIndicators(.never)   // no scroll bars in the window (the owner, 2026-12-16); trackpad and wheel still scroll
         .ignoresSafeArea(.container, edges: .top)
         // no .contentShape(Rectangle()) here: on the whole window it took every click in the title bar's row (Rescan, Other
         // folder, the steps), as a drag of the window (2026-12-15). Night's background takes the drops on empty areas.
         .onDrop(of: [.fileURL], delegate: WindowDrop(accepts: (state.phase == .start && !drop.dropped) || state.phase == .review,
                                                       drop: drop) { folder in Task { await opened(folder) } })
         .environment(drop)
-        .sheet(item: Binding(get: { state.loupe.map(LoupeItem.init) }, set: { state.loupe = $0?.file })) { item in
-            Loupe(file: item.file).environment(state)
-        }
         .onAppear {
             state.undo = undoManager
             if let l = AppState.launch {          // --scan / --demo-scan
@@ -104,8 +109,6 @@ final class DropState {
     var over = false
     var dropped = false
 }
-
-struct LoupeItem: Identifiable { let file: String; var id: String { file } }
 
 /// Start, running and failed share one column, placed a little above centre.
 private struct Column<Content: View>: View {
@@ -445,63 +448,222 @@ struct FailedScreen: View {
 
 // MARK: loupe
 
-/// One photo, big, to judge it. "Actual pixels" shows it 1:1 on this screen to check focus.
+/// One photo, big, to judge it, in a panel over the page it was opened from (the owner, 2026-12-16: not a sheet, so a click
+/// outside it closes it). Left and right, by key or by the arrows at its sides, go through that page's photos
+/// (AppState.loupeOrder) and stop at the ends; the header and Leave out follow. Esc closes it; its buttons have no keys.
 /// The photo is never covered here: whether it's left out shows in the header.
 struct Loupe: View {
     @Environment(AppState.self) private var state
-    @Environment(\.dismiss) private var dismiss
-    @Environment(\.displayScale) private var displayScale
+    @State private var keys: Any?     // the key monitor while the loupe is open
     let file: String
-    @State private var actualPixels = false
-    @State private var full: NSImage?
-    @State private var fullFailed = false
 
     var body: some View {
         let leftOut = state.isLeftOut(file)
-        VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                Text(file).font(Theme.edge).tracking(Theme.monoTracking).foregroundStyle(Theme.paper)
-                if let s = state.score(file) {
-                    Text(String(format: "%.2f", s)).font(Theme.edge).tracking(Theme.monoTracking).foregroundStyle(Theme.bone)
-                }
-                if leftOut {
-                    Text("Left out").font(Theme.edge).tracking(Theme.monoTracking).foregroundStyle(Theme.paper)
-                }
-                Spacer()
-                Toggle("Actual pixels", isOn: $actualPixels).toggleStyle(.switch).controlSize(.small)
-                Button(leftOut ? "Put back" : "Leave out") { state.toggle(file) }.buttonStyle(QuietButton())
-                Button("Done") { dismiss() }.buttonStyle(PrimaryButton()).keyboardShortcut(.cancelAction)
-            }
-            .padding(.horizontal, 18).padding(.vertical, 12)
-            .background(Theme.night)
-            .overlay(alignment: .bottom) { Rectangle().fill(Theme.hair).frame(height: 1) }
-
-            Group {
-                if actualPixels {
-                    if let full {
-                        ScrollView([.horizontal, .vertical]) {
-                            Image(nsImage: full).resizable().interpolation(.none)
-                                .frame(width: full.size.width / displayScale, height: full.size.height / displayScale)
-                        }
-                    } else if fullFailed {
-                        Text("This photo couldn't be opened at full size.").font(Theme.body).foregroundStyle(Theme.bone)
-                    } else {
-                        ProgressView().controlSize(.small).tint(Theme.paper)
+        ZStack {
+            // the dimmed page: a click on it closes the loupe, one on the panel (above it, opaque) doesn't. A Button: a tap
+            // gesture here took no click (--check-loupe). Not for VoiceOver or Tab: Done and Esc close it.
+            Button { state.loupe = nil } label: { Theme.night.opacity(0.8) }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .accessibilityHidden(true)
+            VStack(spacing: 0) {
+                HStack(spacing: 12) {
+                    Text(file).font(Theme.edge).tracking(Theme.monoTracking).foregroundStyle(Theme.paper)
+                        .lineLimit(1).truncationMode(.middle)
+                    if let s = state.score(file) {
+                        Text(String(format: "%.2f", s)).font(Theme.edge).tracking(Theme.monoTracking).foregroundStyle(Theme.bone)
                     }
-                } else {
-                    Thumb(url: state.url(file), px: 1800).padding(16)
+                    if leftOut {
+                        Text("Left out").font(Theme.edge).tracking(Theme.monoTracking).foregroundStyle(Theme.paper)
+                    }
+                    Spacer(minLength: 12)
+                    // one size for both (the owner, 2026-12-16), so "Put back" never moves Done
+                    Button(leftOut ? "Put back" : "Leave out") { state.toggle(file) }
+                        .buttonStyle(QuietButton(width: 112, height: 40))
+                    Button("Done") { state.loupe = nil }
+                        .buttonStyle(PrimaryButton(width: 112))
                 }
+                .padding(.horizontal, 18).padding(.vertical, 12)
+                .overlay(alignment: .bottom) { Rectangle().fill(Theme.hair).frame(height: 1) }
+                LoupePhoto(file: file, url: state.url(file)).id(file)   // a new photo: its own images, at fit
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Theme.night)
+            .overlay(Rectangle().strokeBorder(Theme.rule))
+            .padding(.top, TitleBar.height + 12).padding([.horizontal, .bottom], 28)
         }
-        .frame(minWidth: 960, minHeight: 700)
-        .background(Theme.night)
-        .task(id: actualPixels) {
-            guard actualPixels, full == nil else { return }
-            let url = state.url(file)
-            full = await Task.detached(priority: .userInitiated) { ThumbCache.shared.loadFullSize(url) }.value
-            fullFailed = full == nil
+        // the keys, by a local monitor: it sees every key the app gets, whatever has the focus. SwiftUI focus set on appear
+        // was sometimes not taken on a reopen, and ← → Esc went nowhere (audit, reproduced in an active window)
+        .onAppear {
+            keys = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { e in
+                // plain keys only: an arrow carries .function and .numericPad, which aren't modifiers here
+                let mods = e.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting([.function, .numericPad, .capsLock])
+                guard mods.isEmpty else { return e }
+                let code = e.keyCode
+                let handled = MainActor.assumeIsolated { () -> Bool in
+                    guard state.loupe != nil else { return false }
+                    switch code {
+                    case 123: state.loupeGo(-1)
+                    case 124: state.loupeGo(1)
+                    case 53: state.loupe = nil
+                    default: return false
+                    }
+                    return true
+                }
+                return handled ? nil : e
+            }
         }
+        .onDisappear { if let k = keys { NSEvent.removeMonitor(k) }; keys = nil }
+    }
+}
+
+/// The loupe's photo, the arrows either side of it and its zoom. Pinch, + and − zoom from fit to twice actual pixels; + and −
+/// stop at actual pixels on the way (1:1 on this screen, what the old "Actual pixels" switch showed). Drag pans. The photo
+/// shows at 1800 px, and whole once the zoom wants more pixels than that copy has.
+private struct LoupePhoto: View {
+    @Environment(AppState.self) private var state
+    @Environment(\.displayScale) private var displayScale
+    let file: String
+    let url: URL
+    @State private var shown: NSImage?      // 1800 px; the page's 720 px copy until that's in, so an arrow never shows a blank
+    @State private var full: NSImage?
+    @State private var pinchFrom: CGFloat?  // the zoom when a pinch began
+    @State private var dragFrom: CGSize?    // the pan when a drag began
+    static let gutter: CGFloat = 64, bar: CGFloat = 52, inset: CGFloat = 16
+
+    init(file: String, url: URL) {
+        self.file = file
+        self.url = url
+        _shown = State(initialValue: ThumbCache.shared.cached(url, 1800) ?? ThumbCache.shared.cached(url, 720))
+    }
+
+    /// The photo in an area: its size at fit, its zoom over fit, the most zoom, the zoom of actual pixels, its long side in pixels.
+    private struct Zoom { var base: CGSize; var scale: CGFloat; var most: CGFloat; var one: CGFloat; var px: CGFloat
+        var size: CGSize { CGSize(width: base.width * scale, height: base.height * scale) }
+    }
+
+    private func zoom(_ area: CGSize) -> Zoom? {
+        guard let img = full ?? shown, img.size.width > 0, img.size.height > 0,
+              area.width > 2 * Self.inset, area.height > 2 * Self.inset else { return nil }
+        let fit = min((area.width - 2 * Self.inset) / img.size.width, (area.height - 2 * Self.inset) / img.size.height)
+        let base = CGSize(width: img.size.width * fit, height: img.size.height * fit)
+        // the photo's long side: the engine's record of it (the copy shown may be cut down), else the copy's
+        let px = max(state.photos[file].map { CGFloat(max($0.w ?? 0, $0.h ?? 0)) } ?? 0, img.size.width, img.size.height)
+        let one = px / displayScale / max(base.width, base.height)
+        let most = max(2, 2 * one)
+        return Zoom(base: base, scale: min(max(state.loupeScale, 1), most), most: most, one: one, px: px)
+    }
+
+    /// `p` kept so the photo never leaves a gap at the area's edge.
+    private func clamp(_ p: CGSize, _ z: Zoom, _ area: CGSize) -> CGSize {
+        let x = max(0, (z.size.width - area.width) / 2), y = max(0, (z.size.height - area.height) / 2)
+        return CGSize(width: min(x, max(-x, p.width)), height: min(y, max(-y, p.height)))
+    }
+
+    /// Zoom to `s`, about the area's centre.
+    private func set(_ s: CGFloat, _ z: Zoom, _ area: CGSize) {
+        let new = min(max(s, 1), z.most), pan = clamp(state.loupePan, z, area)
+        state.loupePan = new == 1 ? .zero : CGSize(width: pan.width * new / z.scale, height: pan.height * new / z.scale)
+        state.loupeScale = new
+    }
+
+    /// + and −: double or halve, stopping at actual pixels on the way.
+    private func step(_ up: Bool, _ z: Zoom) -> CGFloat {
+        let next = up ? z.scale * 2 : z.scale / 2
+        if up, z.scale < z.one - 0.001, next > z.one { return z.one }
+        if !up, z.scale > z.one + 0.001, next < z.one { return z.one }
+        return next
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let area = CGSize(width: max(0, geo.size.width - 2 * Self.gutter), height: max(0, geo.size.height - Self.bar))
+            let z = zoom(area)
+            VStack(spacing: 0) {
+                HStack(spacing: 0) {
+                    arrow(-1)
+                    photo(z, area).frame(width: area.width, height: area.height).clipped()
+                    arrow(1)
+                }
+                controls(z, area).frame(height: Self.bar)
+            }
+        }
+        .task {   // the 1800 px copy; the cache answers at once for a photo seen before
+            let u = url
+            if let img = await Task.detached(priority: .userInitiated, operation: { ThumbCache.shared.load(u, 1800) }).value { shown = img }
+        }
+    }
+
+    @ViewBuilder private func photo(_ z: Zoom?, _ area: CGSize) -> some View {
+        if let z, let img = full ?? shown {
+            let pan = clamp(state.loupePan, z, area)
+            // more pixels on screen than the copy has, and the photo has more: load it whole (not cached: it's big)
+            // (against the 1800 px copy even while the page's 720 px one stands in: at fit it never needs the whole photo; audit)
+            let copy = max(1800, max(img.size.width, img.size.height))
+            let wantFull = full == nil && max(z.size.width, z.size.height) * displayScale > copy + 1 && z.px > copy
+            Image(nsImage: img).resizable().interpolation(.high)
+                .frame(width: z.size.width, height: z.size.height)
+                .offset(pan)
+                .frame(width: area.width, height: area.height)
+                .contentShape(Rectangle())
+                .gesture(DragGesture(minimumDistance: 1)
+                    .onChanged { v in
+                        let from = dragFrom ?? pan
+                        dragFrom = from
+                        state.loupePan = clamp(CGSize(width: from.width + v.translation.width, height: from.height + v.translation.height), z, area)
+                    }
+                    .onEnded { _ in dragFrom = nil })
+                .simultaneousGesture(MagnifyGesture()
+                    .onChanged { v in
+                        let from = pinchFrom ?? z.scale
+                        pinchFrom = from
+                        set(from * v.magnification, z, area)
+                    }
+                    .onEnded { _ in pinchFrom = nil })
+                .task(id: wantFull) {
+                    guard wantFull else { return }
+                    let u = url
+                    full = await Task.detached(priority: .userInitiated, operation: { ThumbCache.shared.loadFullSize(u) }).value
+                }
+        } else {
+            Rectangle().fill(Theme.hair).padding(Self.inset)
+        }
+    }
+
+    /// Hidden at the page's first and last photo: the loupe stops there.
+    private func arrow(_ by: Int) -> some View {
+        let to = state.loupeNeighbour(by), name = by < 0 ? "Previous photo" : "Next photo"
+        return Button { state.loupeGo(by) } label: {
+            Text(by < 0 ? "\u{2190}" : "\u{2192}").font(Theme.mono(22)).frame(width: 20, height: 64)
+        }
+        .buttonStyle(QuietButton())
+        .opacity(to == nil ? 0 : 1)
+        .disabled(to == nil)
+        .accessibilityHidden(to == nil)
+        .accessibilityLabel(to.map { "\(name), \($0)" } ?? name)
+        .help(name)
+        .frame(width: Self.gutter)
+    }
+
+    private func controls(_ z: Zoom?, _ area: CGSize) -> some View {
+        let s = z?.scale ?? 1
+        let percent = z.map { Int(($0.scale / $0.one * 100).rounded()) }
+        return HStack(spacing: 8) {
+            Button("\u{2212}") { if let z { set(step(false, z), z, area) } }
+                .buttonStyle(QuietButton(width: 36)).disabled(s <= 1)
+                .accessibilityLabel("Zoom out")
+            Text(percent.map { "\($0)%" } ?? "")
+                .font(Theme.edge).tracking(Theme.monoTracking).foregroundStyle(Theme.bone)
+                .frame(width: 52)
+                .help("Of actual pixels")
+                .accessibilityLabel(percent.map { "Zoom \($0) percent of actual pixels" } ?? "")
+            Button("+") { if let z { set(step(true, z), z, area) } }
+                .buttonStyle(QuietButton(width: 36)).disabled(z == nil || s >= (z?.most ?? 1))
+                .accessibilityLabel("Zoom in")
+            Button("Fit") { if let z { set(1, z, area) } }
+                .buttonStyle(QuietButton()).disabled(s <= 1)
+                .accessibilityLabel("Zoom to fit")
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .overlay(alignment: .top) { Rectangle().fill(Theme.hair).frame(height: 1) }
     }
 }

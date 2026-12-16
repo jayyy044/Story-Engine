@@ -1,16 +1,18 @@
 import SwiftUI
 
-/// Heading + one or two lines of plain explanation at the top of a step.
+/// Heading + one or two lines of plain explanation at the top of a step (Similar images has none: the owner, 2026-12-16).
 struct StepHeader: View {
     let title: String
-    let detail: String
+    var detail: String? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(title).font(Theme.heading).tracking(-0.96).foregroundStyle(Theme.paper)
-            Text(detail).font(Theme.body).foregroundStyle(Theme.bone)
-                .lineSpacing(3).frame(maxWidth: 660, alignment: .leading)
-                .fixedSize(horizontal: false, vertical: true)
+            if let detail {
+                Text(detail).font(Theme.body).foregroundStyle(Theme.bone)
+                    .lineSpacing(3).frame(maxWidth: 660, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 }
@@ -87,9 +89,7 @@ struct GroupsStep: View {
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 30) {
-                        StepHeader(
-                            title: groups.count == 1 ? "1 set of similar images" : "\(groups.count) sets of similar images",
-                            detail: "Bursts and repeats of the same moment, top score first. Keep the one you like, or keep them all.")
+                        StepHeader(title: groups.count == 1 ? "1 set of similar images" : "\(groups.count) sets of similar images")
                         ForEach(Array(groups.enumerated()), id: \.offset) { i, group in
                             GroupRow(index: i, group: group)
                         }
@@ -112,22 +112,30 @@ private struct GroupRow: View {
     let index: Int
     let group: [String]
 
+    /// A set starts undecided: nothing left out, neither button chosen, both clickable (the owner, 2026-12-16). Once decided
+    /// (either button, or Leave out / Put back on one of its photos), the button that matches what's kept shows as chosen;
+    /// a mix that matches neither chooses neither.
     var body: some View {
         let top = state.top(in: group)
         let kept = group.filter { !state.isLeftOut($0) }.count
+        let decided = state.isDecided(group)
+        let all = decided && kept == group.count, onlyTop = decided && state.isOnlyTopKept(group)
+        let shots = group.count == 1 ? "1 shot" : "\(group.count) shots"
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .firstTextBaseline, spacing: 12) {
                 Text("Set \(index + 1)").font(Theme.sans(17, 500))
                     .foregroundStyle(Theme.paper)
-                Text(kept == group.count ? "\(group.count) shots, keeping all" : "\(group.count) shots, keeping \(kept)")
+                Text(!decided ? "\(shots), not decided yet" : kept == group.count ? "\(shots), keeping all" : "\(shots), keeping \(kept)")
                     .font(Theme.small).foregroundStyle(Theme.bone)
                 Spacer()
                 Button("Keep all") { state.keepAll(group) }
-                    .buttonStyle(QuietButton()).disabled(kept == group.count)
+                    .buttonStyle(QuietButton(chosen: all))
                     .accessibilityLabel("Keep all in set \(index + 1)")
+                    .accessibilityAddTraits(all ? .isSelected : [])
                 Button("Keep top score") { state.keepOnlyTop(group) }
-                    .buttonStyle(QuietButton()).disabled(state.isOnlyTopKept(group))
+                    .buttonStyle(QuietButton(chosen: onlyTop))
                     .accessibilityLabel("Keep only the top score in set \(index + 1)")
+                    .accessibilityAddTraits(onlyTop ? .isSelected : [])
             }
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 210, maximum: 250), spacing: 14)],
                       alignment: .leading, spacing: 14) {
@@ -200,11 +208,9 @@ struct FlaggedStep: View {
 
 struct SummaryStep: View {
     @Environment(AppState.self) private var state
-    /// The photos left out when this step opened. Fixed for the visit, so putting
-    /// one back doesn't slide a different photo under the pointer.
-    @State private var shown: [String] = []
 
     var body: some View {
+        let shown = state.summaryShown   // fixed for the visit (AppState.step)
         let total = state.scoredCount
         let leftOut = state.left.count
         VStack(spacing: 0) {
@@ -233,6 +239,5 @@ struct SummaryStep: View {
                     .buttonStyle(PrimaryButton()).keyboardShortcut(.defaultAction)
             }
         }
-        .onAppear { shown = state.left.sorted() }
     }
 }

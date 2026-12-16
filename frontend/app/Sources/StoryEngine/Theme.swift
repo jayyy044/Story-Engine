@@ -46,33 +46,66 @@ extension Color {
     }
 }
 
-/// Main action: an Electric slab with Paper text (10.8:1), square like the prototype's CTA.
+/// Main action: an Electric slab with Paper text (10.8:1), square like the prototype's CTA. On hover a Paper face with
+/// Electric text wipes in (Wipe). `width`: one fixed width, for a pair that must match (the loupe's).
 struct PrimaryButton: ButtonStyle {
-    @Environment(\.isEnabled) private var enabled
+    var width: CGFloat? = nil
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(Theme.sans(15, 500))
-            .foregroundStyle(Theme.paper)
-            .padding(.horizontal, 18).frame(minHeight: 40)
-            .background(Rectangle().fill(Theme.electric))
+        Wipe(label: configuration.label, font: Theme.sans(15, 500), plain: (Theme.paper, Theme.electric),
+             lit: (Theme.electric, Theme.paper), outline: false, pad: 18, width: width, height: 40)
             .scaleEffect(configuration.isPressed ? 0.98 : 1)
-            .opacity(enabled ? 1 : 0.4)
-            .contentShape(Rectangle())
     }
 }
 
-/// Secondary action: Paper text in a Bone outline, quiet. Dims when disabled.
+/// Secondary action: Paper text in a Bone outline, quiet. On hover a Paper face with Night text wipes in (Wipe); `chosen`
+/// holds that face, for the choice a set of similar images has made (Steps.swift). Dims when disabled.
 struct QuietButton: ButtonStyle {
-    @Environment(\.isEnabled) private var enabled
+    var chosen = false
+    var width: CGFloat? = nil
+    var height: CGFloat = 32
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(Theme.sans(14, 500))
-            .foregroundStyle(Theme.paper)
-            .padding(.horizontal, 14).frame(minHeight: 32)
-            .background(Rectangle().fill(configuration.isPressed ? Theme.hair : Theme.night))
-            .overlay(Rectangle().strokeBorder(Theme.bone.opacity(0.6)))
+        Wipe(label: configuration.label, chosen: chosen, font: Theme.sans(14, 500),
+             plain: (Theme.paper, configuration.isPressed ? Theme.hair : Theme.night), lit: (Theme.night, Theme.paper),
+             outline: true, pad: 14, width: width, height: height)
+    }
+}
+
+/// The hover every Primary and Quiet button shares (the owner, 2026-12-16: "one theme everywhere", as the start screen's
+/// CTA and the scan's Continue): the lit face wipes in from the trailing side over the plain one, on the CTA's curve. The
+/// plain face is the button as it was, so nothing changes size. Disabled: dimmed, no hover. Reduce Motion: the faces swap.
+private struct Wipe: View {
+    let label: ButtonStyleConfiguration.Label
+    var chosen = false
+    let font: Font
+    let plain: (fg: Color, bg: Color)
+    let lit: (fg: Color, bg: Color)
+    let outline: Bool
+    let pad: CGFloat
+    let width: CGFloat?
+    let height: CGFloat
+    @Environment(\.isEnabled) private var enabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hover = false
+
+    var body: some View {
+        let on = chosen || (hover && enabled)
+        face(plain, outline: outline)
+            .overlay {
+                // at rest the mask sits wholly off the button, so no sliver of the lit face shows
+                face(lit, outline: false)
+                    .mask { GeometryReader { g in Rectangle().offset(x: on ? 0 : g.size.width) } }
+                    .animation(reduceMotion ? nil : .timingCurve(0.19, 1, 0.22, 1, duration: 0.28), value: on)
+                    .accessibilityHidden(true)   // one label to read, not two
+            }
             .opacity(enabled ? 1 : 0.4)
             .contentShape(Rectangle())
+            .onHover { hover = $0 }
+    }
+    private func face(_ c: (fg: Color, bg: Color), outline: Bool) -> some View {
+        label.font(font).foregroundStyle(c.fg)
+            .padding(.horizontal, pad).frame(width: width).frame(minHeight: height)
+            .background(Rectangle().fill(c.bg))
+            .overlay { if outline { Rectangle().strokeBorder(Theme.bone.opacity(0.6)) } }
     }
 }
 

@@ -43,10 +43,24 @@ struct PhotoInfo: Decodable, Equatable {
 /// What the person decided, written to .story/choices.json. Nothing is deleted from disk.
 struct Choices: Codable, Equatable {
     struct Flag: Codable, Equatable { let file: String; let removed: Bool }
-    struct Group: Codable, Equatable { let files: [String]; let removed: [String] }
+    struct Group: Codable, Equatable {
+        let files: [String]
+        let removed: [String]
+        /// The person chose for this set: Keep all, Keep top score, or Leave out / Put back on one of its photos (the owner,
+        /// 2026-12-16: a set starts undecided). Files from before have no such field: false.
+        var decided = false
+    }
     var flagged: [Flag]
     var groups: [Group]
     var removed: [String]   // every photo removed, sorted
+}
+
+extension Choices.Group {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(files: try c.decode([String].self, forKey: .files), removed: try c.decode([String].self, forKey: .removed),
+                  decided: try c.decodeIfPresent(Bool.self, forKey: .decided) ?? false)
+    }
 }
 
 enum StoryFiles {
