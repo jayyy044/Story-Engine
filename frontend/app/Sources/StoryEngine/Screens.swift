@@ -8,18 +8,21 @@ import UniformTypeIdentifiers
 struct RootView: View {
     @Environment(AppState.self) private var state
     @Environment(\.undoManager) private var undoManager
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var drop = DropState()
 
     var body: some View {
+        // the scan's Continue slides the scan screen out and the weak-photo step in (an animated change only: ScanScreen)
+        let slide: AnyTransition = reduceMotion ? .opacity : .push(from: .trailing)
         VStack(spacing: 0) {
             TitleBar()
             switch state.phase {
             case .start: IntroGate { StartScreen() }   // the launch intro, once (Intro.swift)
-            case .running: RunningScreen()
+            case .running: ScanScreen().transition(slide)
             case .failed(let message): FailedScreen(message: message)
             case .review:
                 switch state.step {
-                case .flagged: FlaggedStep()
+                case .flagged: FlaggedStep().transition(slide)
                 case .groups: GroupsStep()
                 case .summary: SummaryStep()
                 }
@@ -35,7 +38,16 @@ struct RootView: View {
         .sheet(item: Binding(get: { state.loupe.map(LoupeItem.init) }, set: { state.loupe = $0?.file })) { item in
             Loupe(file: item.file).environment(state)
         }
-        .onAppear { state.undo = undoManager }
+        .onAppear {
+            state.undo = undoManager
+            if let l = AppState.launch {          // --scan / --demo-scan
+                AppState.launch = nil
+                state.replay = l.replay
+                state.autosave = !l.replay        // a replay writes nothing into the folder
+                state.folder = l.folder
+                state.scan()
+            }
+        }
         .onChange(of: undoManager) { state.undo = undoManager }
     }
 
@@ -130,20 +142,29 @@ struct StartScreen: View {
     /// a 24 pt gap; the box 363 pt tall, 11 below it), with 42 pt either side as at every width, and 121 above and below.
     static let minWindow = CGSize(width: 1240 * minScale, height: 820 * minScale)
 
+    /// The group's layout in an area of `size` on a screen of `D` device pixels a point: its scale, the gap between the hero's
+    /// column and the box, and the group's left and top (the box's top). The scan screen (ScanScreen) uses it too, so its
+    /// window lands where the box was.
+    static func placement(_ size: CGSize, D: CGFloat) -> (s: CGFloat, gap: CGFloat, left: CGFloat, top: CGFloat) {
+        let s = scale(size)
+        // the hero's 552 pt column holds the headline's longer line (525 pt) and 27 pt of the gap to the box; the rest is
+        // 48 pt (75 pt in all) where the height sets the scale, else what the width leaves with 42.5 pt either side
+        // (51 pt at scale 1, 24 at 0.8)
+        let gap = min(48 * s, max(24, size.width - 1104 * s - 85)).rounded()
+        // centred (7 pt above, as the hero), on whole device pixels: on a half point (1x) the box's centred title rounds to
+        // a pixel beside the launch intro's copy of it, which is laid out from a whole pixel (IntroLayout, the same sums)
+        let pb = (14 * s).rounded()
+        let left = ((size.width - (2 * (552 * s).rounded() + gap)) / 2 * D).rounded() / D
+        let top = ((size.height - ((454 * s).rounded() + pb)) / 2 * D).rounded() / D
+        return (s, gap, left, top)
+    }
+
     var body: some View {
         let lit = pinned.map { $0.p > 0.12 } ?? (drop.over || drop.dropped)   // the prototype lights the CTA at 12% spread
         // The window never gets small enough to drop the box (minWindow).
         GeometryReader { geo in
-            let s = Self.scale(geo.size)
-            // the hero's 552 pt column holds the headline's longer line (525 pt) and 27 pt of the gap to the box; the rest is
-            // 48 pt (75 pt in all) where the height sets the scale, else what the width leaves with 42.5 pt either side
-            // (51 pt at scale 1, 24 at 0.8)
-            let gap = min(48 * s, max(24, geo.size.width - 1104 * s - 85)).rounded()
-            // centred (7 pt above, as the hero), on whole device pixels: on a half point (1x) the box's centred title rounds to
-            // a pixel beside the launch intro's copy of it, which is laid out from a whole pixel (IntroLayout, the same sums)
-            let D: CGFloat = displayScale > 1.5 ? 2 : 1, pb = (14 * s).rounded()
-            let left = ((geo.size.width - (2 * (552 * s).rounded() + gap)) / 2 * D).rounded() / D
-            let top = ((geo.size.height - ((454 * s).rounded() + pb)) / 2 * D).rounded() / D
+            let (s, gap, left, top) = Self.placement(geo.size, D: displayScale > 1.5 ? 2 : 1)
+            let pb = (14 * s).rounded()
             HStack(spacing: gap) {
                 hero(lit, s).frame(width: (552 * s).rounded(), alignment: .leading).padding(.bottom, pb)   // the prototype sits the hero 7 pt above centre
                 BoxWindow(pinned: pinned, layout: s)
@@ -398,39 +419,6 @@ struct BoxWindow: View {
     private func label(_ s: String) -> some View {
         Text(s).font(Theme.mono(Self.mono(layout))).tracking(Self.mono(layout) / 11)
             .foregroundStyle(Theme.paper).padding(.top, Self.labelTop(layout))   // above the gantry, centred on the card (x = 275)
-    }
-}
-
-// MARK: running
-
-struct RunningScreen: View {
-    @Environment(AppState.self) private var state
-
-    var body: some View {
-        let shown = min(state.read, state.total)
-        let fraction = state.total > 0 ? CGFloat(shown) / CGFloat(state.total) : 0
-        Column {
-            Text("Reading \(state.total) photos").font(Theme.heading).tracking(-0.96).foregroundStyle(Theme.paper)
-            Text("Scoring each photo and looking for near-copies. About a quarter of a second per photo.")
-                .font(Theme.body).foregroundStyle(Theme.bone)
-                .fixedSize(horizontal: false, vertical: true)
-            ZStack(alignment: .leading) {
-                Rectangle().fill(Theme.rule)
-                Rectangle().fill(Theme.paper).frame(width: max(6, Theme.column * fraction))
-                    .animation(.easeOut(duration: 0.25), value: fraction)
-            }
-            .frame(height: 4)
-            .accessibilityElement()
-            .accessibilityLabel("Progress")
-            .accessibilityValue("\(shown) of \(state.total) photos")
-            HStack(alignment: .firstTextBaseline) {
-                Text(shown == 0 ? "Starting" : "\(shown) of \(state.total)")
-                    .font(Theme.count).foregroundStyle(Theme.paper)
-                Spacer()
-                Button("Cancel") { state.cancelScan() }
-                    .buttonStyle(QuietButton()).keyboardShortcut(.cancelAction)
-            }
-        }
     }
 }
 

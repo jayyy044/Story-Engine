@@ -32,7 +32,10 @@ enum Main {
             let done = DispatchSemaphore(value: 0)
             Task.detached {
                 do {
-                    try await Engine.run(folder: folder) { n in print("read \(n)") }
+                    let t0 = Date()
+                    try await Engine.run(folder: folder) { lines in
+                        for l in lines { print(String(format: "%6.3f s  read %@ %@", Date().timeIntervalSince(t0), l.file, l.score.map { String(format: "%.4f", $0) } ?? "-")) }
+                    }
                     let r = try StoryFiles.loadReview(folder)
                     print("engine ok: \(r.flagged.count) weak, \(r.groups.count) near-copy sets")
                 } catch {
@@ -44,12 +47,41 @@ enum Main {
             return
         }
         if args.contains("--check-belt") { MainActor.assumeIsolated { Snapshot.checkBelt() } }
+        if args.contains("--check-stream") { Snapshot.checkStream() }
+        if args.contains("--check-closecalls") { Snapshot.checkCloseCalls() }
+        if args.contains("--check-prep") { MainActor.assumeIsolated { Snapshot.checkPrep() } }
+        // `StoryEngine --snapshot-scan <out dir> <scale>`: the scan screen at fixed moments (the repo's sample photos).
+        if let i = args.firstIndex(of: "--snapshot-scan"), args.count > i + 2 {
+            MainActor.assumeIsolated {
+                Snapshot.runScan(out: URL(fileURLWithPath: args[i + 1]), scale: CGFloat(Double(args[i + 2]) ?? 2))
+            }
+            return
+        }
+        // `--scan <folder>` opens the window and scans the folder with the engine; `--demo-scan <folder>` plays the folder's
+        // recorded .story/photos.jsonl and review.json at the engine's measured pace instead, writing nothing. With
+        // AFTERIMG_SCAN_LOG=1 the scan's timings go to stderr (ScanLog).
+        for flag in ["--scan", "--demo-scan"] {
+            if let i = args.firstIndex(of: flag), args.count > i + 1 {
+                AppState.launch = (URL(fileURLWithPath: args[i + 1]), flag == "--demo-scan")
+            }
+        }
+        // `StoryEngine --check-open <folder>` prints what opening it does: "review" (a finished run) or "scan".
+        if let i = args.firstIndex(of: "--check-open"), args.count > i + 1 {
+            print(StoryFiles.finished(URL(fileURLWithPath: args[i + 1])) ? "review" : "scan")
+            return
+        }
         // `StoryEngine --check-drop <path>...` prints the folder a window drop of those paths would open (or "none").
         if let i = args.firstIndex(of: "--check-drop") {
             print(WindowDrop.folder(for: args[(i + 1)...].map { URL(fileURLWithPath: $0) })?.path ?? "none")
             return
         }
-        StoryEngineApp.main()
+        // SIGTERM (`kill`, `killall`) quits as Quit does, so a running engine is stopped (Engine.run); by default it would
+        // end the app at once and leave the engine running.
+        signal(SIGTERM, SIG_IGN)
+        let term = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        term.setEventHandler { NSApp.terminate(nil) }
+        term.resume()
+        withExtendedLifetime(term) { StoryEngineApp.main() }
     }
 }
 
@@ -68,6 +100,7 @@ struct StoryEngineApp: App {
         .commands {
             CommandGroup(replacing: .newItem) {
                 Button("Open Folder…") { state.chooseFolder() }.keyboardShortcut("o")
+                    .disabled(state.phase == .running)     // a scan can't be stopped, so nor left for another folder
             }
         }
     }

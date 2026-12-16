@@ -22,7 +22,10 @@ final class AppState {
     var step: Step = .flagged
     var folder: URL?
     var total = 0           // photos the engine will read
-    var read = 0            // photos read so far
+    var player: ScanPlayer? // the scan screen's playback, while a scan runs and until its ending has slid away
+    var replay = false      // --demo-scan: scans play the folder's recorded run instead of running the engine
+    /// --scan / --demo-scan: the folder RootView scans at launch.
+    static var launch: (folder: URL, replay: Bool)?
     var review: Review?
     var photos: [String: PhotoInfo] = [:]
     var left: Set<String> = []   // photos left out of the Story (never deleted)
@@ -36,6 +39,7 @@ final class AppState {
     // MARK: opening a folder
 
     func chooseFolder() {
+        guard phase != .running else { return }     // a scan can't be stopped (open refuses too)
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
@@ -47,16 +51,19 @@ final class AppState {
 
     /// Shows the last review if the folder has one, else scans it.
     func open(_ url: URL) {
+        guard phase != .running else { return }     // every way in (menu, drop): a scan can't be stopped
         loupe = nil                  // a drop or Open Folder while the loupe is open: its photo is not in the new folder
         runTask?.cancel()
         runTask = nil
+        player?.stop()
+        player = nil
         runID += 1
         folder = url
         review = nil
         photos = [:]
         left = []
         undo?.removeAllActions()
-        if FileManager.default.fileExists(atPath: StoryFiles.review(url).path), (try? load()) != nil { return }
+        if StoryFiles.finished(url), (try? load()) != nil { return }
         scan()
     }
 
@@ -71,31 +78,46 @@ final class AppState {
             phase = .failed("This folder has no JPEG, HEIC or PNG photos.")
             return
         }
-        read = 0
+        player?.stop()
+        let p = ScanPlayer(total: total, folder: folder)
+        player = p
         phase = .running
+        ScanLog.t0 = Date()
+        ScanLog.note("scan \(folder.path), \(total) photos\(replay ? ", replay" : "")")
+        p.start()
+        let replay = replay
         runTask = Task {
             do {
-                try await Engine.run(folder: folder) { n in
-                    if self.runID == id { self.read = n }
-                }
+                let deliver: @MainActor ([PhotoInfo]) -> Void = { lines in if self.runID == id { p.arrive(lines) } }
+                if replay { try await Engine.replay(folder: folder, photos: deliver) } else { try await Engine.run(folder: folder, photos: deliver) }
                 guard runID == id else { return }
-                try Task.checkCancellation()   // Cancel pressed just as the engine finished: back to the last screen
-                try load()
-            } catch is CancellationError {
-                // Cancelled: go back to whatever was on screen before.
-                if runID == id { phase = review == nil ? .start : .review }
-            } catch let e as Engine.Failure {
-                if runID == id { phase = .failed(e.message) }
+                try load(enter: false)         // the scan screen shows its ending; Continue goes on (continueToReview)
+                p.finish(review!, scores: photos.compactMapValues(\.score))
             } catch {
-                if runID == id { phase = .failed(error.localizedDescription) }
+                p.stop()
+                guard runID == id else { return }
+                if player === p { player = nil }
+                switch error {
+                case let e as Engine.Failure: phase = .failed(e.message)
+                default: phase = .failed(error.localizedDescription)
+                }
             }
         }
     }
 
-    func cancelScan() { runTask?.cancel() }
+    /// The scan's Continue: into the weak-photo step. The player goes once the screen has slid away.
+    func continueToReview() {
+        step = .flagged
+        phase = .review
+        let p = player
+        Task {
+            try? await Task.sleep(for: .seconds(1))
+            if let p, player === p, phase == .review { p.stop(); player = nil }
+        }
+    }
 
-    /// Reads review.json + photos.jsonl, and earlier choices if there are any.
-    func load() throws {
+    /// Reads review.json + photos.jsonl, and earlier choices if there are any. `enter`: show the review now.
+    func load(enter: Bool = true) throws {
         guard let folder else { return }
         // Read everything first, then assign, so a failed read changes nothing.
         let r = try StoryFiles.loadReview(folder)
@@ -111,13 +133,15 @@ final class AppState {
         photos = p
         left = l
         step = .flagged
-        phase = .review
+        if enter { phase = .review }
         saveError = nil
     }
 
     func startOver() {
         runTask?.cancel()
         runTask = nil
+        player?.stop()
+        player = nil
         runID += 1
         phase = .start
         folder = nil

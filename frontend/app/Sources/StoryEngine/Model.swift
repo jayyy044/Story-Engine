@@ -15,8 +15,18 @@ struct Review: Decodable {
     }
 }
 
-/// One line of photos.jsonl. SKIP lines have only file and type.
-struct PhotoInfo: Decodable {
+extension Review {
+    /// Close calls: unflagged photos scoring at least the cut and below cut + 0.08 x median, the 3 nearest above the cut
+    /// (fewer if fewer qualify). Ties go by name, so the pick never depends on the order of `scores`.
+    func closeCalls(_ scores: [String: Double]) -> [String] {
+        let weak = Set(flagged), top = flagBelow + 0.08 * median
+        return scores.filter { !weak.contains($0.key) && $0.value >= flagBelow && $0.value < top }
+            .sorted { ($0.value, $0.key) < ($1.value, $1.key) }.prefix(3).map(\.key)
+    }
+}
+
+/// One line of photos.jsonl. SKIP lines have only file and type; a photo the model failed on has no score.
+struct PhotoInfo: Decodable, Equatable {
     let file: String
     let type: String
     let score: Double?
@@ -36,6 +46,13 @@ struct Choices: Codable, Equatable {
 enum StoryFiles {
     static func dir(_ folder: URL) -> URL { folder.appendingPathComponent(".story", isDirectory: true) }
     static func review(_ folder: URL) -> URL { dir(folder).appendingPathComponent("review.json") }
+    /// A finished run: review.json is there and newer than photos.jsonl (the engine writes it last). A run stopped part way,
+    /// say a Rescan when the app quit, leaves photos.jsonl newer than the old review.json: the folder is scanned again.
+    static func finished(_ folder: URL) -> Bool {
+        func modified(_ url: URL) -> Date? { (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date }
+        guard let r = modified(review(folder)), let p = modified(photos(folder)) else { return false }
+        return r >= p
+    }
     static func photos(_ folder: URL) -> URL { dir(folder).appendingPathComponent("photos.jsonl") }
     static func choices(_ folder: URL) -> URL { dir(folder).appendingPathComponent("choices.json") }
 
@@ -76,9 +93,12 @@ enum StoryFiles {
 
     /// Photos the engine will look at: JPEG, HEIC and PNG files, not hidden.
     static func imageCount(_ folder: URL) -> Int {
-        let exts: Set<String> = ["jpg", "jpeg", "heic", "heif", "png"]
         let items = (try? FileManager.default.contentsOfDirectory(
             at: folder, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
-        return items.filter { exts.contains($0.pathExtension.lowercased()) }.count
+        return items.filter { isPhoto($0.lastPathComponent) }.count
+    }
+    /// A file imageCount counts (the scan screen shows only these of photos.jsonl's lines: not .DS_Store, not a .mov).
+    static func isPhoto(_ name: String) -> Bool {
+        !name.hasPrefix(".") && ["jpg", "jpeg", "heic", "heif", "png"].contains((name as NSString).pathExtension.lowercased())
     }
 }

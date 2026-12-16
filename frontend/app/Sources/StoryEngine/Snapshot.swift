@@ -36,7 +36,7 @@ enum Snapshot {
         renderView(VStack(spacing: 0) { TitleBar(); StartScreen(pinned: .init(u: BoxMotion.still, dragK: 1, p: 1, over: true)) }
                     .background(Theme.night).environment(state).environment(DropState()).preferredColorScheme(.dark),
                    size: size, to: out.appendingPathComponent("1b-start-drag.png"))
-        render(state, "2-running") { state.phase = .running; state.total = 53; state.read = 23 }
+        render(state, "2-running") { state.phase = .running; state.total = 53; state.player = ScanPlayer(total: 53, folder: folder) }
         render(state, "3-weak") {
             state.phase = .review; state.step = .flagged
             for f in review.flagged.prefix(2) { state.left.insert(f) }
@@ -308,7 +308,8 @@ enum Snapshot {
         exit(bad == 0 ? 0 : 1)
     }
 
-    static func renderView<V: View>(_ view: V, size: CGSize, scale: CGFloat? = nil, to url: URL) {
+    @discardableResult
+    static func renderView<V: View>(_ view: V, size: CGSize, scale: CGFloat? = nil, to url: URL) -> NSBitmapImageRep? {
         let host = NSHostingView(rootView: view.frame(width: size.width, height: size.height)
             .environment(\.displayScale, scale ?? NSScreen.main?.backingScaleFactor ?? 2))
         host.frame = CGRect(origin: .zero, size: size)
@@ -316,13 +317,325 @@ enum Snapshot {
         window.contentView = host
         host.layoutSubtreeIfNeeded()
         RunLoop.main.run(until: Date().addingTimeInterval(0.6))   // let SwiftUI finish (and animations end)
+        return capture(host, size: size, scale: scale ?? window.backingScaleFactor, to: url)
+    }
+
+    /// `host` as it is drawn now, to a PNG at `url`.
+    @discardableResult
+    static func capture(_ host: NSView, size: CGSize, scale s: CGFloat, to url: URL) -> NSBitmapImageRep? {
         host.layoutSubtreeIfNeeded()
-        let s = scale ?? window.backingScaleFactor
         guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width * s), pixelsHigh: Int(size.height * s),
                                          bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
-                                         colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else { return }
+                                         colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else { return nil }
         rep.size = size   // points: the rep's pixel size sets the scale
         host.cacheDisplay(in: host.bounds, to: rep)
         try? rep.representation(using: .png, properties: [:])?.write(to: url)
+        return rep
+    }
+}
+
+// MARK: the scan screen
+
+extension Snapshot {
+    /// The 17 sample photos (docs/design/assets/photos) as the real engine read them: its photos.jsonl order, scores and sizes,
+    /// and its review.json (recorded 2026-12-15 on a scratch copy).
+    nonisolated static let samples: [PhotoInfo] = [
+        ("hike-summit-01", 0.8178, 1500, 1125), ("concert-crowd-01", 0.5144, 1125, 1500), ("concert-crowd-02", 0.5262, 1500, 1125),
+        ("weak-roadtrip-blur", 0.3823, 1500, 1000), ("weak-concert-blur", 0.1197, 1200, 1500), ("roadtrip-windshield-01", 0.6095, 1500, 1000),
+        ("party-lights-02", 0.6468, 1500, 997), ("party-lights-01", 0.2049, 999, 1500), ("burst-sunset-b", 0.4893, 1500, 1000),
+        ("burst-sunset-a", 0.5048, 1500, 1000), ("weak-party-dark", 0.4157, 1500, 1000), ("burst-valley-b", 0.6026, 1000, 1500),
+        ("burst-valley-a", 0.5894, 1000, 1500), ("hike-trail-01", 0.8, 1500, 1000), ("party-cheers-01", 0.5646, 1001, 1500),
+        ("city-night-01", 0.4903, 1500, 1000), ("city-night-02", 0.5682, 1500, 1000),
+    ].map { PhotoInfo(file: $0.0 + ".jpg", type: "JPEG", score: $0.1, w: $0.2, h: $0.3) }
+    nonisolated static let sampleReview = Review(median: 0.5262, flagBelow: 0.4735,
+                                     flagged: ["weak-concert-blur.jpg", "party-lights-01.jpg", "weak-roadtrip-blur.jpg", "weak-party-dark.jpg"],
+                                     groups: [["burst-sunset-b.jpg", "burst-sunset-a.jpg"], ["burst-valley-b.jpg", "burst-valley-a.jpg"]])
+
+    /// `StoryEngine --snapshot-scan <out dir> <scale>`: the scan screen at fixed moments, at screen scale 1 or 2, from the
+    /// sample photos: the first photo resolving, a drop (mid-fall, landing, at rest), the pile of 3, the grid mid-way, the
+    /// ending (close calls in light Signal, then in Electric), and a 150-photo folder's grid mid-way and at the end; then the
+    /// live player, 17 photos at the engine's pace and 150 fast. Each frame asserts the grid's cells drawn.
+    static func runScan(out: URL, scale: CGFloat) {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+        var repo = URL(fileURLWithPath: #filePath)
+        for _ in 0..<5 { repo.deleteLastPathComponent() }
+        let dir = repo.appendingPathComponent("docs/design/assets/photos")
+        let scores = Dictionary(uniqueKeysWithValues: samples.map { ($0.file, $0.score!) })
+        // 150 photos: img_0001... in the sample order, repeating; weak where the sample is, each name a photo of its own
+        let big = (0..<150).map { k -> PhotoInfo in
+            let p = samples[k % 17]
+            return PhotoInfo(file: String(format: "img_%04d.jpg", k + 1), type: "JPEG", score: p.score, w: p.w, h: p.h)
+        }
+        let sampleOf = Dictionary(uniqueKeysWithValues: big.enumerated().map { ($1.file, samples[$0 % 17].file) })
+        let bigReview = Review(median: sampleReview.median, flagBelow: sampleReview.flagBelow,
+                               flagged: big.filter { sampleReview.flagged.contains(sampleOf[$0.file]!) }.map(\.file),
+                               groups: (0..<16).map { ["img_\($0)a", "img_\($0)b"] })
+        let bigScores = Dictionary(uniqueKeysWithValues: big.map { ($0.file, $0.score!) })
+        let moments: [(String, [PhotoInfo], Int, Int?, Review?, Double)] = [
+            ("1-first-resolving", samples, 0, 12, nil, 1),
+            ("1b-drop-midfall", samples, 3, 16, nil, 0.45),
+            ("1c-drop-landing", samples, 3, 8, nil, 1.07),
+            ("1d-drop-rest", samples, 3, 4, nil, 1),
+            ("2-pile-of-3", samples, 3, nil, nil, 1),
+            ("3-grid-midway", samples, 9, 6, nil, 1),
+            ("4-end-yellow", samples, 17, nil, sampleReview, 1),
+            ("6-grid-midway-150", big, 70, 8, nil, 1),
+            ("7-grid-end-150", big, 150, nil, bigReview, 1),
+        ]
+        let content = CGSize(width: size.width, height: size.height - TitleBar.height)
+        var bad = 0
+        // the grid's cells in view with n photos read: the rows begun, up to ScanGrid.rows of them (the bottom one partly full)
+        let cols = ScanGrid.metrics(StartScreen.placement(content, D: scale).s, width: gridWidth(scale)).cols
+        func inView(_ n: Int) -> Int { n - max(0, (n + cols - 1) / cols - ScanGrid.rows) * cols }
+        func expectStrip(_ rep: NSBitmapImageRep?, _ want: Int, _ name: String, upTo most: Int? = nil) {
+            let got = rep.map { gridCells($0, scale: scale) } ?? -1, most = most ?? want
+            print("\(name): \(got) grid thumbnails drawn (want \(want == most ? "\(want)" : "\(want)-\(most)"))")
+            if got < want || got > most { bad += 1; print("FAIL \(name): the grid drew \(got) thumbnails, want \(want)-\(most)") }
+        }
+        for (name, lines, n, step, review, fall) in moments {
+            let state = AppState()
+            state.autosave = false
+            state.folder = URL(fileURLWithPath: "/Users/owner/Pictures/Summer 2026", isDirectory: true)
+            state.total = lines.count
+            let p = ScanPlayer(total: lines.count, folder: dir)
+            p.source = { dir.appendingPathComponent(sampleOf[$0] ?? $0) }
+            p.geometry = ScanGeometry(layout: StartScreen.scale(content), D: scale)
+            let sc = lines.count == 150 ? bigScores : scores
+            p.pin(lines, read: n, step: step, fall: fall, review: review.map { ($0, sc) })
+            state.player = p
+            state.phase = .running
+            let rep = renderView(RootView().environment(state).preferredColorScheme(.dark), size: size, scale: scale,
+                                 to: out.appendingPathComponent("scan-\(name).png"))
+            expectStrip(rep, inView(n), name)
+            if name == "3-grid-midway" {     // the owner's comparison: the labels in Departure Mono 22, Bone (shipped: Hubot Sans)
+                ScanColumn.monoLabels = true
+                renderView(RootView().environment(state).preferredColorScheme(.dark), size: size, scale: scale,
+                           to: out.appendingPathComponent("scan-3b-midway-mono-labels.png"))
+                ScanColumn.monoLabels = false
+            }
+        }
+
+        // The live path: the player as a scan plays it (turns, catching up, thumbnails made off the main thread), fed the
+        // samples at the engine's measured pace, captured mid-scan and at the end. The strip must show every photo read.
+        let state = AppState()
+        state.autosave = false
+        state.folder = URL(fileURLWithPath: "/Users/owner/Pictures/Summer 2026", isDirectory: true)
+        state.total = samples.count
+        let p = ScanPlayer(total: samples.count, folder: dir)
+        state.player = p
+        state.phase = .running
+        let host = NSHostingView(rootView: RootView().environment(state).preferredColorScheme(.dark)
+            .frame(width: size.width, height: size.height).environment(\.displayScale, scale))
+        host.frame = CGRect(origin: .zero, size: size)
+        let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = host
+        func spin(_ secs: Double, until ok: () -> Bool = { false }) {
+            let end = Date().addingTimeInterval(secs)
+            while !ok() && Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
+        }
+        spin(0.2)
+        p.start()
+        Task { @MainActor in
+            let R = ScanTiming.replay
+            for (k, line) in samples.enumerated() {
+                try? await Task.sleep(for: .milliseconds(k == 0 ? R.load + R.first : R.per[(k * 7) % R.per.count]))
+                p.arrive([line])
+            }
+            try? await Task.sleep(for: .milliseconds(R.end + R.exit))
+            p.finish(sampleReview, scores: scores)
+        }
+        spin(10) { p.settled.count >= 9 }
+        let settledBefore = p.settled.count    // read at least 250 ms before the capture: their thumbnails have faded in
+        spin(0.25)
+        expectStrip(capture(host, size: size, scale: scale, to: out.appendingPathComponent("scan-8-live-midway.png")),
+                    settledBefore, "8-live-midway", upTo: p.settled.count)
+        spin(10) { p.ended }
+        spin(0.8)
+        expectStrip(capture(host, size: size, scale: scale, to: out.appendingPathComponent("scan-9-live-end.png")), samples.count, "9-live-end")
+        p.stop()
+
+        // 150 photos, live, a line every 60 ms (catching up: skips, rows scrolling in): the grid's last 5 rows at the end
+        state.total = big.count
+        let q = ScanPlayer(total: big.count, folder: dir)
+        q.source = { dir.appendingPathComponent(sampleOf[$0] ?? $0) }
+        state.player = q
+        spin(0.2)
+        q.start()
+        Task { @MainActor in
+            for line in big { try? await Task.sleep(for: .milliseconds(60)); q.arrive([line]) }
+            q.finish(bigReview, scores: bigScores)
+        }
+        spin(30) { q.ended }
+        spin(1.0)
+        expectStrip(capture(host, size: size, scale: scale, to: out.appendingPathComponent("scan-10-live-150-end.png")), inView(150), "10-live-150-end")
+        q.stop()
+        window.contentView = nil
+        print(bad == 0 ? "scan snapshots at \(Int(scale))x written to \(out.path)" : "snapshot-scan: \(bad) failed")
+        if bad > 0 { exit(1) }
+    }
+
+    /// The grid's column width in a rendered window at `scale`.
+    static func gridWidth(_ scale: CGFloat) -> CGFloat {
+        (552 * StartScreen.placement(CGSize(width: size.width, height: size.height - TitleBar.height), D: scale).s).rounded()
+    }
+
+    /// The grid's cells in view in a rendered window (`Snapshot.size`, at `scale`) that show a photo: cells whose inside is
+    /// mostly not Night (an unread cell is Night inside its Rule outline), or that have the weak underline (a dark photo
+    /// dimmed to 0.45 is close to Night).
+    static func gridCells(_ rep: NSBitmapImageRep, scale: CGFloat) -> Int {
+        let content = CGSize(width: size.width, height: size.height - TitleBar.height)
+        let at = StartScreen.placement(content, D: scale), s = at.s, wh = (454 * s).rounded()
+        let m = ScanGrid.metrics(s, width: gridWidth(scale))
+        func far(_ x: CGFloat, _ y: CGFloat, _ by: CGFloat) -> Bool {
+            guard let c = rep.colorAt(x: Int(x * scale), y: Int(y * scale))?.usingColorSpace(.deviceRGB) else { return false }
+            return max(abs(c.redComponent * 255 - 10), abs(c.greenComponent * 255 - 10), abs(c.blueComponent * 255 - 12)) > by
+        }
+        var n = 0
+        for r in 0..<ScanGrid.rows {
+            let y0 = TitleBar.height + at.top + wh - m.mark - m.cell - CGFloat(r) * m.row
+            for k in 0..<m.cols {
+                let x0 = at.left + CGFloat(k) * m.pitch
+                var lit = 0, all = 0
+                for y in stride(from: y0 + 4, to: y0 + m.cell - 4, by: 1 / scale) {
+                    for x in stride(from: x0 + 4, to: x0 + m.cell - 4, by: 1 / scale) { all += 1; if far(x, y, 6) { lit += 1 } }
+                }
+                let line = far(x0 + m.cell / 2, y0 + m.cell + m.mark - 1, 60)
+                if (all > 0 && Double(lit) / Double(all) > 0.2) || line { n += 1 }
+            }
+        }
+        return n
+    }
+
+    /// `StoryEngine --check-stream`: PhotoStream on a photos.jsonl written in chunks that split lines (one inside a character),
+    /// with a line without a score and a SKIP line, and on stale files. Exits non-zero on a failure.
+    nonisolated static func checkStream() {
+        var bad = 0
+        func check(_ ok: Bool, _ what: String) { if !ok { bad += 1; print("FAIL", what) } }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("check-stream-\(UUID().uuidString)")
+        try! FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("photos.jsonl")
+        let a = #"{"file": "a.jpg", "type": "JPEG", "score": 0.5262, "emb": 0, "w": 1500, "h": 1000, "time": -1.000, "make": "", "model": ""}"# + "\n"
+        let b = #"{"file": "b é.jpg", "type": "JPEG", "score": 0.1197, "emb": 1, "w": 1000, "h": 1500}"# + "\n"
+        let c = #"{"file": "c.heic", "type": "HEIC", "w": 10, "h": 10, "time": -1.000, "make": "", "model": ""}"# + "\n"   // the model failed on it
+        let d = #"{"file": ".DS_Store", "type": "SKIP"}"# + "\n"
+        let all = Data((a + b + c + d).utf8), A = a.utf8.count, B = b.utf8.count
+        let e = Array(all).firstIndex(of: 0xC3)!                    // é's first byte
+        func write(_ data: Data, append: Bool) {
+            if !append { try! data.write(to: url) ; return }
+            let h = try! FileHandle(forWritingTo: url); try! h.seekToEnd(); try! h.write(contentsOf: data); try! h.close()
+        }
+        func names(_ ps: [PhotoInfo]) -> String { ps.map(\.file).joined(separator: ",") }
+        func read(_ s: inout PhotoStream) -> [PhotoInfo] {
+            do { return try s.poll() } catch { check(false, "poll stopped: \(error)"); return [] }
+        }
+        func stops(_ s: inout PhotoStream) -> Bool { do { _ = try s.poll(); return false } catch { return true } }
+
+        // a file from an earlier run, last written an hour ago: not read, and not once the engine has truncated it either
+        write(all, append: false)
+        try! FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-3600)], ofItemAtPath: url.path)
+        var s = PhotoStream(url, since: Date())
+        check(read(&s).isEmpty, "a file an hour old was read")
+        // the engine rewrites it, a chunk at a time: the split lines come out whole, once, in order
+        let cuts = [0, 10, A + 5, e + 1, A + B - 1, all.count]   // nothing, part of a, a and part of b, into é, all of b but its newline, the rest
+        let want = ["", "", "a.jpg", "", "", "b é.jpg,c.heic,.DS_Store"]
+        var got: [PhotoInfo] = []
+        for k in 0..<cuts.count {
+            write(all.subdata(in: (k == 0 ? 0 : cuts[k - 1])..<cuts[k]), append: k > 0)
+            let batch = read(&s)
+            check(names(batch) == want[k], "after \(cuts[k]) bytes: got [\(names(batch))], want [\(want[k])]")
+            got += batch
+        }
+        check(read(&s).isEmpty, "a poll with nothing new returned lines")
+        check(s.offset == UInt64(all.count), "offset \(s.offset), file \(all.count)")
+        check(got.map(\.score) == [0.5262, 0.1197, nil, nil], "scores \(got.map(\.score))")
+        check(got.last?.type == "SKIP" && got.first?.w == 1500, "fields \(got)")
+        // a file written less than a second before the run (the slack the hour-old check allows): still not read until rewritten
+        write(Data((a + b).utf8), append: false)
+        var t = PhotoStream(url, since: Date())
+        check(read(&t).isEmpty, "a file written just before the run was read")
+        Thread.sleep(forTimeInterval: 0.01)
+        write(Data(c.utf8), append: false)
+        check(names(read(&t)) == "c.heic", "the rewritten file wasn't read")
+        // the file changing under the reader (an orphaned engine on the same folder): the scan stops, nothing wrong is read.
+        // Truncated, with a shorter line:
+        var u = PhotoStream(url, since: Date())
+        Thread.sleep(forTimeInterval: 0.01)
+        write(Data((a + b).utf8), append: false)
+        check(names(read(&u)) == "a.jpg,b é.jpg", "the truncation case's first read")
+        let h = try! FileHandle(forWritingTo: url); try! h.truncate(atOffset: 0); try! h.write(contentsOf: Data(c.utf8)); try! h.close()
+        check(stops(&u), "a truncated photos.jsonl wasn't noticed")
+        // a new inode under the same growing file is not a replacement: exFAT/FAT32 (SD cards) give an empty file a made-up
+        // inode that changes at its first write (audit, reproduced). Here the file is recreated with the same lines plus one:
+        var v = PhotoStream(url, since: Date())
+        Thread.sleep(forTimeInterval: 0.01)
+        write(Data(a.utf8), append: false)
+        check(names(read(&v)) == "a.jpg", "the new-inode case's first read")
+        try! FileManager.default.removeItem(at: url)
+        try! Data((a + b).utf8).write(to: url)
+        check(names(read(&v)) == "b é.jpg", "a new inode on a growing photos.jsonl stopped the scan (exFAT, SD cards)")
+        // ponytail: a file replaced by a longer one between two polls (100 ms) isn't caught; shorter is (the truncation case).
+        // a second writer past the end (a hole of zero bytes, then its line):
+        var w = PhotoStream(url, since: Date())
+        Thread.sleep(forTimeInterval: 0.01)
+        write(Data(a.utf8), append: false)
+        check(names(read(&w)) == "a.jpg", "the second-writer case's first read")
+        write(Data(repeating: 0, count: 40) + Data(b.utf8), append: true)
+        check(stops(&w), "a second writer's hole wasn't noticed")
+        print(bad == 0 ? "check-stream ok: \(got.count) lines from \(cuts.count) chunks" : "check-stream: \(bad) failed")
+        exit(bad == 0 ? 0 : 1)
+    }
+
+    /// `StoryEngine --check-prep`: a photo prepared (prefetched) before the scan screen set its real size and scale is made
+    /// again for them before it shows: its ASCII and its photo match the screen's body in device pixels. Exits non-zero on a
+    /// failure.
+    @MainActor static func checkPrep() {
+        var repo = URL(fileURLWithPath: #filePath)
+        for _ in 0..<5 { repo.deleteLastPathComponent() }
+        let dir = repo.appendingPathComponent("docs/design/assets/photos")
+        func spin(_ secs: Double, until ok: () -> Bool) {
+            let end = Date().addingTimeInterval(secs)
+            while !ok() && Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
+        }
+        let p = ScanPlayer(total: samples.count, folder: dir)
+        p.start()                                   // prefetches the engine's first files at the default size (layout 1, 2x)
+        spin(0.5) { false }
+        p.geometry = ScanGeometry(layout: 0.8, D: 1)    // then the screen sets the real one: a 1x display, a smaller window
+        let first = ScanPlayer.engineOrder(dir)[0], line = samples.first { $0.file == first }!
+        p.arrive([line])
+        let w = Int(p.geometry.body.width * p.geometry.D)
+        var bad = 0
+        spin(5) { p.ascii != nil }
+        if p.ascii?.width != w { bad += 1; print("FAIL the ASCII of \(first) is \(p.ascii?.width ?? -1) px wide, want \(w)") }
+        spin(5) { p.pile.last?.image != nil }
+        if p.pile.last?.image?.width != w { bad += 1; print("FAIL the photo of \(first) is \(p.pile.last?.image?.width ?? -1) px wide, want \(w)") }
+        p.stop()
+        print(bad == 0 ? "check-prep ok: \(first) shown at \(w) px, made again for the screen's size" : "check-prep: \(bad) failed")
+        exit(bad == 0 ? 0 : 1)
+    }
+
+    /// `StoryEngine --check-closecalls`: Review.closeCalls on fixed inputs. Exits non-zero on a failure.
+    nonisolated static func checkCloseCalls() {
+        var bad = 0
+        func check(_ r: Review, _ scores: [String: Double], _ want: [String], _ what: String) {
+            let got = r.closeCalls(scores)
+            if got != want { bad += 1; print("FAIL \(what): got \(got), want \(want)") }
+        }
+        // cut 0.4, median 0.5: close calls score in [0.4, 0.44)
+        let r = Review(median: 0.5, flagBelow: 0.4, flagged: ["w1", "w2"], groups: [])
+        check(r, ["w1": 0.3, "a": 0.6, "b": 0.45, "c": 0.9], [], "none qualify")
+        check(r, [:], [], "no photos")
+        check(r, ["a": 0.41, "b": 0.5, "w1": 0.2], ["a"], "fewer than 3")
+        check(r, ["a": 0.43, "b": 0.401, "c": 0.42, "d": 0.415, "e": 0.439], ["b", "d", "c"], "the 3 closest above the cut")
+        check(r, ["a": 0.4, "b": 0.39999, "w1": 0.4], ["a"], "exactly at the cut (a flagged one there stays out)")
+        check(r, ["w2": 0.41, "a": 0.42], ["a"], "a flagged photo above the cut stays out")
+        check(r, ["b": 0.41, "a": 0.41, "c": 0.41, "d": 0.41], ["a", "b", "c"], "ties go by name")
+        check(r, ["a": 0.4399, "b": 0.4401], ["a"], "the top of the band is out")
+        // the sample folder's real review: 3 of its 4 candidates (0.4893, 0.4903, 0.5048; not 0.5144)
+        let scores = Dictionary(uniqueKeysWithValues: Snapshot.samples.map { ($0.file, $0.score!) })
+        check(Snapshot.sampleReview, scores, ["burst-sunset-b.jpg", "city-night-01.jpg", "burst-sunset-a.jpg"], "the samples")
+        print(bad == 0 ? "check-closecalls ok" : "check-closecalls: \(bad) failed")
+        exit(bad == 0 ? 0 : 1)
     }
 }
