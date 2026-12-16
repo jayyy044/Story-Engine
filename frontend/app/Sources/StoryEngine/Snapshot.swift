@@ -38,9 +38,9 @@ enum Snapshot {
                     .background(Theme.night).environment(state).environment(DropState()).preferredColorScheme(.dark),
                    size: size, to: out.appendingPathComponent("1b-start-drag.png"))
         render(state, "2-running") { state.phase = .running; state.total = 53; state.player = ScanPlayer(total: 53, folder: folder) }
-        render(state, "3-near-copies") {   // the biggest set decided (Keep top score), the others not decided yet
+        render(state, "3-near-copies") {   // the biggest set decided (Keep top score) and folded into its pile, the others open
             state.phase = .review; state.step = .groups
-            if let biggest = review.groups.max(by: { $0.count < $1.count }) { state.keepOnlyTop(biggest) }
+            if let biggest = review.groups.max(by: { $0.count < $1.count }) { state.keepOnlyTop(biggest); state.folded.insert(biggest) }
         }
         render(state, "4-weak") {      // entered after the set choice: a flagged photo left out in its set is not shown
             state.step = .flagged
@@ -752,6 +752,27 @@ extension Snapshot {
         again.step = .flagged                       // its tab, clicked while open
         check(Set(again.flaggedShown) == ["blur.jpg", "s1-weak.jpg"],
               "a photo left out on the Flagged page vanished after Summary and Back: \(again.flaggedShown)")
+        // the chosen button clicked again (the owner, 2026-12-16): the set undecided, its photos back, saved, one Undo step
+        let um = UndoManager()
+        um.groupsByEvent = false
+        again.undo = um
+        um.beginUndoGrouping(); again.keepOnlyTop(sets[1]); um.endUndoGrouping()   // set 2: Keep top score, s2-b left out
+        again.folded.insert(sets[1])                                             // and folded, as its pile
+        um.beginUndoGrouping(); again.undecide(sets[1]); um.endUndoGrouping()      // Keep top score, clicked again
+        let back = (try? Data(contentsOf: StoryFiles.choices(dir))).flatMap { try? JSONDecoder().decode(Choices.self, from: $0) }
+        check(!again.isDecided(sets[1]) && !again.left.contains("s2-b.jpg") && !again.folded.contains(sets[1]),
+              "Keep top score again: decided \(again.isDecided(sets[1])), left \(again.left.sorted()), folded \(again.folded.contains(sets[1]))")
+        check(back?.groups[1].decided == false && back?.groups[1].removed == [], "Keep top score again saved \(String(describing: back?.groups[1]))")
+        um.undo()
+        check(again.isDecided(sets[1]) && again.left.contains("s2-b.jpg"), "⌘Z after Keep top score again: decided \(again.isDecided(sets[1])), left \(again.left.sorted())")
+        um.beginUndoGrouping(); again.keepAll(sets[1]); um.endUndoGrouping()       // Keep all, then Keep all again
+        um.beginUndoGrouping(); again.undecide(sets[1]); um.endUndoGrouping()
+        let back2 = (try? Data(contentsOf: StoryFiles.choices(dir))).flatMap { try? JSONDecoder().decode(Choices.self, from: $0) }
+        check(!again.isDecided(sets[1]) && again.left.isDisjoint(with: sets[1]) && back2?.groups[1].decided == false,
+              "Keep all again: decided \(again.isDecided(sets[1])), left \(again.left.sorted()), saved \(String(describing: back2?.groups[1]))")
+        um.undo()
+        check(again.isDecided(sets[1]) && again.left.isDisjoint(with: sets[1]), "⌘Z after Keep all again: decided \(again.isDecided(sets[1]))")
+        again.undo = nil
         again.continueToReview()                    // the scan's Continue (and so a Rescan's) lands on step 1
         check(again.step == .groups, "Continue lands on \(again.step), want Similar images")
         // a choices.json from before sets could be decided (no "decided"): it loads, its photos still left out; the set with
@@ -772,9 +793,90 @@ extension Snapshot {
         exit(bad == 0 ? 0 : 1)
     }
 
+    /// `StoryEngine --check-rows`: the even rows (PhotoRows.rows) on mixed shapes at several widths: every photo once, in
+    /// order; every row but the last fills the width within 1 pt; the last isn't stretched (it keeps the target height and
+    /// fits). Then the Similar images page in an offscreen window: a set folding above the view leaves what's on screen
+    /// where it was, and one folding in view doesn't scroll the page. Exits non-zero on a failure.
+    @MainActor static func checkRows() {
+        var bad = 0
+        func check(_ ok: Bool, _ what: String) { if !ok { bad += 1; print("FAIL", what) } }
+        let aspects: [CGFloat] = [1.5, 0.75, 1.333, 0.5625, 2.4, 1, 1.5, 0.667, 3.5, 1.778, 0.8, 1.5, 1.5]
+        for width: CGFloat in [1184, 936, 500, 200] {
+            for n in [1, 2, 5, aspects.count] {
+                let a = Array(aspects.prefix(n)), rows = PhotoRows.rows(a, width: width, height: 230, gap: 20)
+                check(rows.flatMap { Array($0.range) } == Array(a.indices), "\(n) photos at \(width): rows \(rows.map(\.range))")
+                for (k, r) in rows.enumerated() {
+                    let w = a[r.range].reduce(0) { $0 + $1 * r.height } + 20 * CGFloat(r.range.count - 1)
+                    let last = k == rows.count - 1
+                    if !last || abs(w - width) <= 1 { check(abs(w - width) <= 1, "\(n) photos at \(width): row \(k) is \(w) wide") }
+                    else { check(r.height == 230 && w < width, "\(n) photos at \(width): last row \(w) wide at height \(r.height), want 230 and narrower") }
+                }
+            }
+        }
+
+        // the page: 4 sets of 3 photos, set 1 decided and open; Points are from the top of the document
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("afterimg-rows-\(UUID().uuidString)")
+        try! FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let ctx = CGContext(data: nil, width: 300, height: 200, bitsPerComponent: 8, bytesPerRow: 0,
+                            space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        ctx.setFillColor(CGColor(srgbRed: 0.4, green: 0.5, blue: 0.3, alpha: 1)); ctx.fill(CGRect(x: 0, y: 0, width: 300, height: 200))
+        let png = NSBitmapImageRep(cgImage: ctx.makeImage()!).representation(using: .png, properties: [:])!
+        let sets = (1...4).map { g in (1...3).map { "g\(g)-\($0).png" } }
+        for f in sets.joined() { try! png.write(to: dir.appendingPathComponent(f)) }
+        let ui = AppState()
+        ui.autosave = false
+        ui.folder = dir
+        ui.photos = Dictionary(uniqueKeysWithValues: sets.joined().enumerated().map {
+            ($1, PhotoInfo(file: $1, type: "PNG", score: 0.5 + Double($0) / 100, w: 1500, h: 1000)) })
+        ui.review = Review(median: 0.5, flagBelow: 0.1, flagged: [], groups: sets)
+        ui.phase = .review
+        ui.step = .groups
+        ui.keepAll(sets[0])
+        ui.keepAll(sets[1])
+        let window = NSWindow(contentRect: CGRect(origin: CGPoint(x: -8000, y: -8000), size: size), styleMask: [.titled],
+                              backing: .buffered, defer: false)
+        window.contentView = NSHostingView(rootView: RootView().environment(ui).preferredColorScheme(.dark))
+        window.orderFrontRegardless()
+        func settle(_ t: Double = 0.4) { RunLoop.main.run(until: Date().addingTimeInterval(t)) }
+        func find(_ v: NSView) -> NSScrollView? { (v as? NSScrollView) ?? v.subviews.lazy.compactMap(find).first }
+        settle(0.8)
+        if let sv = find(window.contentView!), let doc = sv.documentView {
+            /// how far the view is from the document's top, and the document's height
+            func at() -> (top: CGFloat, height: CGFloat) {
+                let b = sv.contentView.bounds, h = doc.frame.height
+                return (doc.isFlipped ? b.minY : h - b.maxY, h)
+            }
+            func scroll(_ top: CGFloat) {
+                let h = doc.frame.height, b = sv.contentView.bounds
+                sv.contentView.scroll(to: NSPoint(x: b.minX, y: doc.isFlipped ? top : h - top - b.height))
+                sv.reflectScrolledClipView(sv.contentView)
+                settle()
+            }
+            scroll(260)                               // set 1's header is above the view, its photos partly in it
+            let before = at()
+            ui.folded.insert(sets[0]); settle(0.8)    // its fold comes due (or an Undo) while it's up there
+            let after = at(), shrank = before.height - after.height
+            check(shrank > 100, "set 1 didn't fold: the page went from \(before.height) to \(after.height) tall")
+            check(abs((before.top - after.top) - shrank) <= 1,
+                  "a set folding above the view moved the page: the view went from \(before.top) to \(after.top) down, the page shrank \(shrank)")
+            scroll(20)                                // set 2 in view
+            let before2 = at()
+            ui.folded.insert(sets[1]); settle(0.8)
+            let after2 = at()
+            check(before2.height - after2.height > 100 && abs(after2.top - before2.top) <= 1,
+                  "a set folding in view: the page \(before2.height) to \(after2.height) tall, the view \(before2.top) to \(after2.top) down")
+        } else { check(false, "no NSScrollView on the Similar images page") }
+        window.orderOut(nil)
+        try? FileManager.default.removeItem(at: dir)
+
+        print(bad == 0 ? "check-rows ok" : "check-rows: \(bad) failed")
+        exit(bad == 0 ? 0 : 1)
+    }
+
     /// `StoryEngine --check-loupe`: what a render can't show. The loupe's left and right go through the page it was opened
-    /// from in the page's order (Similar images set after set, each top score first; Flagged its shown list; Summary its
-    /// list, fixed for the visit), stop at both ends, and every new photo opens at fit. Exits non-zero on a failure.
+    /// from in the page's order (Similar images only the open photo's set, top score first; Flagged its shown list; Summary
+    /// its list, fixed for the visit), stop at both ends, and every new photo opens at fit. Exits non-zero on a failure.
     @MainActor static func checkLoupe() {
         var bad = 0
         func check(_ ok: Bool, _ what: String) { if !ok { bad += 1; print("FAIL", what) } }
@@ -795,6 +897,7 @@ extension Snapshot {
             return seen
         }
         func pages(_ step: String, _ want: [String]) {
+            st.loupe = want[0]   // on Similar images the order is the open photo's set
             check(st.loupeOrder == want, "\(step): order \(st.loupeOrder), want \(want)")
             check(walk(want[0], 1) == want, "\(step): right from the first goes \(walk(want[0], 1)), want \(want) and a stop")
             check(walk(want.last!, -1) == want.reversed(), "\(step): left from the last goes \(walk(want.last!, -1))")
@@ -805,11 +908,13 @@ extension Snapshot {
         }
 
         st.step = .groups   // set 2's top score is listed second, so "listed order" can't pass for "top score first"
-        pages("Similar images", ["s1-top.jpg", "s1-b.jpg", "s1-weak.jpg", "s2-b.jpg", "s2-a.jpg"])
+        // each set on its own: right stops at set 1's last photo, left at set 2's first (the owner, 2026-12-16)
+        pages("Similar images, set 1", ["s1-top.jpg", "s1-b.jpg", "s1-weak.jpg"])
+        pages("Similar images, set 2", ["s2-b.jpg", "s2-a.jpg"])
         // zoom: back to fit on a new photo, by key or arrow; kept when an end stops the move (the photo didn't change)
-        st.loupe = "s1-weak.jpg"; st.loupeScale = 3; st.loupePan = CGSize(width: 40, height: -20)
+        st.loupe = "s1-b.jpg"; st.loupeScale = 3; st.loupePan = CGSize(width: 40, height: -20)
         st.loupeGo(1)
-        check(st.loupe == "s2-b.jpg" && st.loupeScale == 1 && st.loupePan == .zero,
+        check(st.loupe == "s1-weak.jpg" && st.loupeScale == 1 && st.loupePan == .zero,
               "next photo opened at zoom \(st.loupeScale), pan \(st.loupePan), want fit")
         st.loupe = "s2-a.jpg"; st.loupeScale = 3
         st.loupeGo(1)

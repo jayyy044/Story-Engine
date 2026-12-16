@@ -51,6 +51,7 @@ enum Main {
         if args.contains("--check-closecalls") { Snapshot.checkCloseCalls() }
         if args.contains("--check-choices") { MainActor.assumeIsolated { Snapshot.checkChoices() } }
         if args.contains("--check-loupe") { MainActor.assumeIsolated { Snapshot.checkLoupe() } }
+        if args.contains("--check-rows") { MainActor.assumeIsolated { Snapshot.checkRows() } }
         if args.contains("--check-prep") { MainActor.assumeIsolated { Snapshot.checkPrep() } }
         // `StoryEngine --snapshot-scan <out dir> <scale>`: the scan screen at fixed moments (the repo's sample photos).
         if let i = args.firstIndex(of: "--snapshot-scan"), args.count > i + 2 {

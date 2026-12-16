@@ -190,12 +190,12 @@ struct StartScreen: View {
             HStack(spacing: (20 * s).rounded()) {
                 Button { state.chooseFolder() } label: {
                     // the lit face (Paper, Electric text) wipes in from the box's side over the plain one (Electric, Paper text);
-                    // at rest its mask sits wholly off the button, so no sliver of it shows
+                    // at rest its mask is empty, so no sliver of it shows
                     cta(lit, ink: false, s)
                         .overlay {
                             cta(lit, ink: true, s)
-                                .mask { Rectangle().offset(x: lit ? 0 : Self.ctaWidth(s)) }
-                                .animation(.timingCurve(0.19, 1, 0.22, 1, duration: 0.28), value: lit)
+                                .mask { DitherWipe(progress: lit ? 1 : 0) }
+                                .animation(DitherWipe.animation, value: lit)
                         }
                         .contentShape(Rectangle())
                 }
@@ -629,13 +629,14 @@ private struct LoupePhoto: View {
         }
     }
 
-    /// Hidden at the page's first and last photo: the loupe stops there.
+    /// Hidden at the page's first and last photo: the loupe stops there. A bare glyph (the owner, 2026-12-16: "they don't
+    /// need a box around them"); the whole gutter beside the photo takes the click.
     private func arrow(_ by: Int) -> some View {
         let to = state.loupeNeighbour(by), name = by < 0 ? "Previous photo" : "Next photo"
         return Button { state.loupeGo(by) } label: {
-            Text(by < 0 ? "\u{2190}" : "\u{2192}").font(Theme.mono(22)).frame(width: 20, height: 64)
+            Text(by < 0 ? "\u{2190}" : "\u{2192}").font(Theme.mono(22)).frame(width: Self.gutter).frame(maxHeight: .infinity)
         }
-        .buttonStyle(QuietButton())
+        .buttonStyle(MonoButton())
         .opacity(to == nil ? 0 : 1)
         .disabled(to == nil)
         .accessibilityHidden(to == nil)
@@ -648,19 +649,20 @@ private struct LoupePhoto: View {
         let s = z?.scale ?? 1
         let percent = z.map { Int(($0.scale / $0.one * 100).rounded()) }
         return HStack(spacing: 8) {
-            Button("\u{2212}") { if let z { set(step(false, z), z, area) } }
-                .buttonStyle(QuietButton(width: 36)).disabled(s <= 1)
+            // bare, as the arrows (the owner, 2026-12-16), each in a hit area the size the boxed ones had
+            Button { if let z { set(step(false, z), z, area) } } label: { Text("\u{2212}").font(Theme.mono(22)).frame(width: 36, height: 32) }
+                .buttonStyle(MonoButton()).disabled(s <= 1)
                 .accessibilityLabel("Zoom out")
             Text(percent.map { "\($0)%" } ?? "")
                 .font(Theme.edge).tracking(Theme.monoTracking).foregroundStyle(Theme.bone)
                 .frame(width: 52)
                 .help("Of actual pixels")
                 .accessibilityLabel(percent.map { "Zoom \($0) percent of actual pixels" } ?? "")
-            Button("+") { if let z { set(step(true, z), z, area) } }
-                .buttonStyle(QuietButton(width: 36)).disabled(z == nil || s >= (z?.most ?? 1))
+            Button { if let z { set(step(true, z), z, area) } } label: { Text("+").font(Theme.mono(22)).frame(width: 36, height: 32) }
+                .buttonStyle(MonoButton()).disabled(z == nil || s >= (z?.most ?? 1))
                 .accessibilityLabel("Zoom in")
-            Button("Fit") { if let z { set(1, z, area) } }
-                .buttonStyle(QuietButton()).disabled(s <= 1)
+            Button { if let z { set(1, z, area) } } label: { Text("Fit").padding(.horizontal, 14).frame(height: 32) }
+                .buttonStyle(MonoButton()).disabled(s <= 1)
                 .accessibilityLabel("Zoom to fit")
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

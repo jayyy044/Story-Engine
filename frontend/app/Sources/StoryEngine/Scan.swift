@@ -860,8 +860,8 @@ private struct ContinueButton: View {
             face(ink: false)
                 .overlay {
                     face(ink: true)
-                        .mask { GeometryReader { g in Rectangle().offset(x: lit ? 0 : g.size.width) } }
-                        .animation(.timingCurve(0.19, 1, 0.22, 1, duration: 0.28), value: lit)
+                        .mask { DitherWipe(progress: lit ? 1 : 0) }
+                        .animation(DitherWipe.animation, value: lit)
                 }
                 .contentShape(Rectangle())
         }

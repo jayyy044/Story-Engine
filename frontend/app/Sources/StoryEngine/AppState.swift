@@ -47,7 +47,12 @@ final class AppState {
     var left: Set<String> = []   // photos left out of the Story (never deleted)
     /// Sets of similar images the person has decided (the owner, 2026-12-16: "Keep all shouldn't be standard, it should be
     /// something the user clicks"). Nothing is left out of an undecided set, but neither of its buttons shows as chosen.
-    var decided: Set<[String]> = []
+    var decided: Set<[String]> = [] {
+        didSet { folded.formIntersection(decided) }   // an undecided set (Undo, its chosen button clicked again) never stays folded
+    }
+    /// Sets shown folded into a pile on Similar images (the owner, 2026-12-16, mock B "Piles"): a set folds after Keep all or
+    /// Keep top score (GroupRow) and opens on a click. Not saved: a load folds every decided set, and only those.
+    var folded: Set<[String]> = []
     var loupe: String? {         // photo open in the loupe
         didSet { if loupe != oldValue { loupeScale = 1; loupePan = .zero } }   // every photo opens at fit (the owner, 2026-12-16)
     }
@@ -171,6 +176,7 @@ final class AppState {
         // a set a rescan changed starts undecided again, unless one of its photos is left out: that was a choice (an old
         // choices.json has no `decided`; audit)
         decided = Set(r.groups.filter { decidedSets.contains(Set($0)) || !l.isDisjoint(with: $0) })
+        folded = decided
         flaggedMade = false
         step = .groups
         if enter { phase = .review }
@@ -219,13 +225,22 @@ final class AppState {
 
     func isDecided(_ group: [String]) -> Bool { decided.contains(group) }
 
+    /// A photo's width over its height, upright: photos.jsonl's w and h are the size after the EXIF rotation (backend
+    /// setup.h; decode applies it as ThumbCache does), so a HEIC shot sideways is as tall as its thumbnail. 3:2 if unknown.
+    func aspect(_ file: String) -> CGFloat {
+        guard let p = photos[file], let w = p.w, let h = p.h, w > 0, h > 0 else { return 1.5 }
+        return CGFloat(w) / CGFloat(h)
+    }
+
     // MARK: the loupe
 
     /// The photos of the page the loupe was opened from, in the page's order: its arrows and the arrow keys go through them
-    /// (the owner, 2026-12-16). The page can't change under the loupe, and each list holds while photos change on it.
+    /// (the owner, 2026-12-16). The page can't change under the loupe, and each list holds while photos change on it. On
+    /// Similar images only the open photo's set, top score first as GroupRow shows it ("it should just stay in the same
+    /// set": the owner, 2026-12-16).
     var loupeOrder: [String] {
         switch step {
-        case .groups: (review?.groups ?? []).flatMap(ordered)   // set after set, each top score first, as GroupRow
+        case .groups: loupe.flatMap { f in review?.groups.first { $0.contains(f) } }.map(ordered) ?? []
         case .flagged: flaggedShown
         case .summary: summaryShown
         }
@@ -254,6 +269,15 @@ final class AppState {
             for f in group where f != top { left.insert(f) }
             left.remove(top)
             decided.insert(group)
+        }
+    }
+
+    /// The chosen button clicked again (the owner, 2026-12-16): the set back to undecided, every photo of it kept. Keep all
+    /// left nothing out, so nothing else changes; Keep top score's photos come back. One undoable step, as any choice.
+    func undecide(_ group: [String]) {
+        change("Clear Choice") {
+            left.subtract(group)
+            decided.remove(group)
         }
     }
 

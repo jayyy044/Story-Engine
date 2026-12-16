@@ -73,6 +73,35 @@ struct QuietButton: ButtonStyle {
 /// The hover every Primary and Quiet button shares (the owner, 2026-12-16: "one theme everywhere", as the start screen's
 /// CTA and the scan's Continue): the lit face wipes in from the trailing side over the plain one, on the CTA's curve. The
 /// plain face is the button as it was, so nothing changes size. Disabled: dimmed, no hover. Reduce Motion: the faces swap.
+/// The hover wipe's mask (the owner, 2026-12-16, from button-wipe-dither.html: the coarse one, 0.9 s): the lit face comes
+/// in from the trailing side, its leading edge an ordered dither of 3 pt cells over a 24 pt band, the scan screen's
+/// pixels. `progress` 0: nothing shows; 1: all of it.
+struct DitherWipe: Shape {
+    var progress: CGFloat
+    var animatableData: CGFloat { get { progress } set { progress = newValue } }
+    static let animation = Animation.timingCurve(0.19, 1, 0.22, 1, duration: 0.9)
+    private static let cell: CGFloat = 3, band: CGFloat = 24
+    private static let bayer: [[CGFloat]] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]]   // 4x4 thresholds
+
+    func path(in r: CGRect) -> Path {
+        var p = Path()
+        let front = progress * (r.width + Self.band)          // the leading edge, from the trailing side
+        let solid = min(max(front - Self.band, 0), r.width)    // behind the band, all of it shows
+        if solid > 0 { p.addRect(CGRect(x: r.maxX - solid, y: r.minY, width: solid, height: r.height)) }
+        guard front > solid else { return p }
+        // in the band a cell shows once the front is past it by its threshold's share of the band
+        let c = Self.cell
+        for (j, y) in stride(from: r.minY, to: r.maxY, by: c).enumerated() {
+            for (i, x) in stride(from: r.minX, to: r.maxX, by: c).enumerated() {
+                let d = r.maxX - x                             // this cell's distance from the trailing side
+                guard d > solid, d <= front else { continue }
+                if d <= front - Self.band * (Self.bayer[j % 4][i % 4] + 0.5) / 16 { p.addRect(CGRect(x: x, y: y, width: c, height: c)) }
+            }
+        }
+        return p
+    }
+}
+
 private struct Wipe: View {
     let label: ButtonStyleConfiguration.Label
     var chosen = false
@@ -91,10 +120,10 @@ private struct Wipe: View {
         let on = chosen || (hover && enabled)
         face(plain, outline: outline)
             .overlay {
-                // at rest the mask sits wholly off the button, so no sliver of the lit face shows
+                // at rest the mask is empty, so no sliver of the lit face shows
                 face(lit, outline: false)
-                    .mask { GeometryReader { g in Rectangle().offset(x: on ? 0 : g.size.width) } }
-                    .animation(reduceMotion ? nil : .timingCurve(0.19, 1, 0.22, 1, duration: 0.28), value: on)
+                    .mask { DitherWipe(progress: on ? 1 : 0) }
+                    .animation(reduceMotion ? nil : DitherWipe.animation, value: on)
                     .accessibilityHidden(true)   // one label to read, not two
             }
             .opacity(enabled ? 1 : 0.4)
@@ -109,13 +138,31 @@ private struct Wipe: View {
     }
 }
 
-/// Small text action in the mono style (title bar): Bone, Paper while pressed.
+/// Bare text, no box (title bar; the loupe's arrows and zoom: "they don't need a box around them", the owner, 2026-12-16):
+/// Bone, Paper on hover or press; dimmed when disabled. Mono 11 unless the label sets its font; the label's frame is the
+/// hit area.
 struct MonoButton: ButtonStyle {
+    var font = Theme.edge, tracking = Theme.monoTracking   // a card's Leave out: the same quiet face in its sans
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(Theme.edge).tracking(Theme.monoTracking)
-            .foregroundStyle(configuration.isPressed ? Theme.paper : Theme.bone)
+        MonoFace(label: configuration.label, pressed: configuration.isPressed, font: font, tracking: tracking)
+    }
+}
+
+private struct MonoFace: View {
+    let label: ButtonStyleConfiguration.Label
+    let pressed: Bool
+    let font: Font
+    let tracking: CGFloat
+    @Environment(\.isEnabled) private var enabled
+    @State private var hover = false
+
+    var body: some View {
+        label
+            .font(font).tracking(tracking)
+            .foregroundStyle(enabled && (hover || pressed) ? Theme.paper : Theme.bone)
+            .opacity(enabled ? 1 : 0.4)
             .contentShape(Rectangle())
+            .onHover { hover = $0 }
     }
 }
 
