@@ -353,9 +353,9 @@ struct IntroGate<Content: View>: View {
     /// Prepares the art off the main thread once the size holds, then plays until the title card has left the box.
     private func play(_ size: CGSize) async {
         if run != nil { finish(); return }                      // a resize or a move to another screen mid-intro: straight to the start screen
-        guard waiting, !reduceMotion, size.width > 0 else { waiting = false; return }
+        guard waiting, !reduceMotion, size.width > 0 else { finish(); return }
         let env = ProcessInfo.processInfo.environment["AFTERIMG_INTRO"]
-        if env == "off" { waiting = false; return }
+        if env == "off" { finish(); return }
         try? await Task.sleep(for: .milliseconds(30))           // a new window is laid out at the default size first
         if Task.isCancelled { return }
         let D: CGFloat = displayScale > 1.5 ? 2 : 1
@@ -365,7 +365,7 @@ struct IntroGate<Content: View>: View {
             return IntroArt(art: a, width: size.width)
         }.value
         if Task.isCancelled { return }
-        guard let art else { waiting = false; return }          // no bundle art (swift run): the start screen as is
+        guard let art else { finish(); return }                 // no bundle art (swift run): the start screen as is
         IntroGate.played = true
         // the intro's clock starts after a lead under Night: the start screen mounts, and its box loads the art (cached by now)
         // and builds its belt's tracks (about 10 ms on the main thread), before the first moving frame
@@ -385,6 +385,7 @@ struct IntroGate<Content: View>: View {
     }
 
     private func finish() {
+        Warm.start()    // the first scan's engine and model, once the intro is over (or at once without one): Warm.swift
         guard let r = run else { waiting = false; return }
         if let m = r.monitor { NSEvent.removeMonitor(m) }
         r.monitor = nil

@@ -70,6 +70,7 @@ final class AppState {
     /// Runs the engine on the folder, then shows its review.
     func scan() {
         guard let folder else { return }
+        Warm.cancel()                  // the scan loads the model and ONNX Runtime itself
         runTask?.cancel()
         runID += 1
         let id = runID
