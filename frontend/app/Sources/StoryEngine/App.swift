@@ -50,6 +50,7 @@ enum Main {
         if args.contains("--check-stream") { Snapshot.checkStream() }
         if args.contains("--check-closecalls") { Snapshot.checkCloseCalls() }
         if args.contains("--check-choices") { MainActor.assumeIsolated { Snapshot.checkChoices() } }
+        if args.contains("--check-quit") { MainActor.assumeIsolated { Snapshot.checkQuit() } }
         if args.contains("--check-store") { Snapshot.checkStore() }
         if args.contains("--check-decisions") { MainActor.assumeIsolated { Snapshot.checkDecisions() } }
         if let i = args.firstIndex(of: "--store-crash-child"), args.count > i + 1 { Snapshot.storeCrashChild(URL(fileURLWithPath: args[i + 1])) }
@@ -91,8 +92,39 @@ enum Main {
     }
 }
 
+enum AppPaths {
+    static var support: URL { FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("afterimg") }
+    static var decisionsStore: URL { support.appendingPathComponent("decisions.sqlite") }
+}
+
+/// Quit and any window closing save the Similar-images clicks, then wait for the store's queue to finish. A flush outside
+/// Similar does nothing, and inside it sends only what changed since the last save plus any file an earlier save didn't
+/// write (one it couldn't read is tried again at each flush, so each close waits on that read), so any window closing is
+/// fine. A panel closing (Open Folder…'s) is skipped: waiting there on a queued save would beachball.
+@MainActor enum Lifecycle {
+    static func install(state: AppState, recorder: Recorder) {
+        for name in [NSApplication.willTerminateNotification, NSWindow.willCloseNotification] {
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: nil) { note in
+                MainActor.assumeIsolated {
+                    if note.object is NSPanel { return }
+                    state.flushMidStep(); recorder.waitUntilIdle()
+                }
+            }
+        }
+    }
+}
+
 struct StoryEngineApp: App {
-    @State private var state = AppState()
+    @State private var state: AppState
+
+    init() {
+        let s = AppState()
+        try? FileManager.default.createDirectory(at: AppPaths.support, withIntermediateDirectories: true)
+        let r = Recorder(storeURL: AppPaths.decisionsStore) { [weak s] in s?.storeError = $0 }
+        s.recorder = r
+        Lifecycle.install(state: s, recorder: r)
+        _state = State(initialValue: s)
+    }
 
     var body: some Scene {
         Window("afterimg", id: "main") {

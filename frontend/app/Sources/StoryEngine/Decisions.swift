@@ -8,7 +8,8 @@ struct PendingRow {
 }
 
 /// One save of Similar images: the decided sets' rows and what they share. `replace`: a full leave-forward save, which
-/// replaces this scan's similar rows (so a set undecided since is gone); a mid-step save only upserts.
+/// replaces this scan's similar rows (so a set undecided since is gone), sparing those of a file it can't read; a mid-step
+/// save only upserts.
 struct SimilarSave {
     var folder: URL; var scanID: String; var scorer: String; var ratio: Double; var median: Double; var rows: [PendingRow]
     var replace = false
@@ -76,16 +77,20 @@ final class Recorder: @unchecked Sendable {
     func startReview(_ r: ReviewRow) { run { try $0.startReview(r) } }
 
     /// Hashes each row's file (one that can't be read is skipped) and copies its embeddings.f32 row (one short or missing
-    /// is left out, the decision still saved), then writes it all in one transaction.
-    func saveSimilar(_ s: SimilarSave) {
-        run { store in
+    /// is left out, the decision still saved), then writes it all in one transaction. A replace spares a skipped file's rows.
+    /// `done` gets, on main, the files it didn't write: every one if the store didn't open or the write failed, else those
+    /// skipped.
+    func saveSimilar(_ s: SimilarSave, done: (@MainActor (_ missed: [String]) -> Void)? = nil) {
+        func tell(_ missed: [String]) { if let done { DispatchQueue.main.async { MainActor.assumeIsolated { done(missed) } } } }
+        run(failed: { tell(s.rows.map(\.file)) }) { store in
             let n = DecisionStore.embeddingBytes
             let embFile = try? FileHandle(forReadingFrom: StoryFiles.dir(s.folder).appendingPathComponent("embeddings.f32"))
             defer { try? embFile?.close() }
             let ts = Int64(Date().timeIntervalSince1970)
             var decisions: [DecisionRow] = [], at: [String: Int] = [:], vecs: [(photoID: String, scorer: String, vec: Data)] = []
+            var skipped: [String] = []
             for r in s.rows {
-                guard let id = self.photoID(s.folder.appendingPathComponent(r.file)) else { continue }
+                guard let id = self.photoID(s.folder.appendingPathComponent(r.file)) else { skipped.append(r.file); continue }
                 let row = DecisionRow(
                     photoID: id, step: "similar", decision: r.decision, how: r.how, folder: s.folder.path, file: r.file,
                     scanID: s.scanID, scorer: s.scorer, ratioUsed: s.ratio, score: r.score, median: s.median,
@@ -104,21 +109,28 @@ final class Recorder: @unchecked Sendable {
                     vecs.append((id, s.scorer, v))
                 }
             }
-            try store.write(decisions: decisions, embeddings: vecs, replacing: s.replace ? (step: "similar", scanID: s.scanID) : nil)
+            // a file it couldn't read (an ejected card, a sleeping drive, deleted): the replace spares its earlier row
+            try store.write(decisions: decisions, embeddings: vecs,
+                            replacing: s.replace ? (step: "similar", scanID: s.scanID, keepFiles: skipped) : nil)
+            tell(skipped)
         }
     }
 
     /// Blocks the caller until every job queued so far is done.
     func waitUntilIdle() { queue.sync {} }
 
-    private func run(_ job: @escaping (DecisionStore) throws -> Void) {
+    /// `failed` runs on the queue if the store didn't open or the job threw.
+    private func run(failed: (() -> Void)? = nil, _ job: @escaping (DecisionStore) throws -> Void) {
         queue.async {
-            guard let store = self.openStore() else { return }
+            guard let store = self.openStore() else { failed?(); return }
             do {
                 try job(store)
                 self.report(self.notice)
                 self.notice = nil
-            } catch { self.report(error.localizedDescription) }   // StoreError's text is the error copy
+            } catch {
+                self.report(error.localizedDescription)   // StoreError's text is the error copy
+                failed?()
+            }
         }
     }
 

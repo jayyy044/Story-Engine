@@ -1065,6 +1065,9 @@ extension Snapshot {
             check(s.scalar("PRAGMA synchronous") == "2", "synchronous FULL")
             check(s.scalar("PRAGMA user_version") == "1", "user_version 1")
             check(s.scalar("SELECT count(*) FROM sqlite_master WHERE name='decisions_scorer_step'") == "1", "index exists")
+            // a reason that ends in a period (SQLite's often do) doesn't get a second one
+            let copy = StoreError.open("table decisions already exists.").localizedDescription
+            check(copy == "Couldn't save your decisions: table decisions already exists. It retries at the next step.", "error copy: \(copy)")
             // the same (photo_id, step) again replaces; the same embedding again is ignored
             try s.write(decisions: [row(id: "p1", decision: "kept")], embeddings: [("p1", "sc", vecA)])
             try s.write(decisions: [row(id: "p1", decision: "dropped")], embeddings: [("p1", "sc", vecB)])
@@ -1115,7 +1118,7 @@ extension Snapshot {
             flagged.step = "flagged"; otherScan.scanID = "/f@2"
             try s.write(decisions: [row(id: "r1"), row(id: "r2"), flagged, otherScan], embeddings: [("r1", "sc", vecA)])
             func ids() -> String? { s.scalar("SELECT group_concat(photo_id) FROM (SELECT photo_id FROM decisions ORDER BY photo_id)") }
-            let replacing = (step: "similar", scanID: "/f@1")
+            let replacing = (step: "similar", scanID: "/f@1", keepFiles: [String]())
             check((try? s.write(decisions: [row(id: "r3")], embeddings: [("r3", "sc", Data(count: 4095))], replacing: replacing)) == nil
                   && ids() == "f1,o1,r1,r2", "a refused batch (bad embedding size) deletes nothing: \(ids() ?? "nil")")
             s.failAfterRows = 1
@@ -1132,6 +1135,7 @@ extension Snapshot {
             let url4 = store("busy")
             nonisolated(unsafe) let holder = try DecisionStore(url: url4)   // its COMMIT comes from another thread
             let patient = try DecisionStore(url: url4, busyMillis: 1000), hasty = try DecisionStore(url: url4, busyMillis: 100)
+            check(hasty.scalar("PRAGMA busy_timeout") == "100", "busyMillis sets the timeout: \(hasty.scalar("PRAGMA busy_timeout") ?? "nil")")
             _ = holder.scalar("BEGIN IMMEDIATE")
             DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) { _ = holder.scalar("COMMIT") }
             let t0 = Date()
@@ -1142,7 +1146,8 @@ extension Snapshot {
             var got: StoreError?
             do { try hasty.write(decisions: [row(id: "b2")], embeddings: []) } catch { got = error }
             if case .busy? = got {} else { check(false, "a held lock with a 100 ms timeout: \(String(describing: got)), want .busy") }
-            check(Date().timeIntervalSince(t1) < 0.3, "gave up after \(Date().timeIntervalSince(t1)) s")
+            // loose: SQLite counts requested sleep, which timer coalescing stretches in a background process (~0.7 s seen)
+            check(Date().timeIntervalSince(t1) < 2, "gave up after \(Date().timeIntervalSince(t1)) s")
             Thread.sleep(forTimeInterval: 0.3 - Date().timeIntervalSince(t1))
             _ = holder.scalar("COMMIT")
             check(holder.scalar("SELECT group_concat(photo_id) FROM decisions") == "b1", "busy rows: \(holder.scalar("SELECT group_concat(photo_id) FROM decisions") ?? "nil")")
@@ -1171,6 +1176,88 @@ extension Snapshot {
 
 // MARK: the decisions recorder
 extension Snapshot {
+    /// Quit and window close save the Similar-images clicks and wait for the store (Lifecycle.install, as App uses it).
+    @MainActor static func checkQuit() {
+        var bad = 0
+        func check(_ ok: Bool, _ what: String) { if !ok { bad += 1; print("FAIL", what) } }
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("check-quit-\(UUID().uuidString)")
+        func makeFolder(_ name: String, _ files: [String], sets: [[String]], size: Int = 20) -> URL {
+            let dir = root.appendingPathComponent(name), s = StoryFiles.dir(dir)
+            try! fm.createDirectory(at: s, withIntermediateDirectories: true)
+            try! files.enumerated().map { "{\"file\": \"\($1)\", \"type\": \"JPEG\", \"score\": 0.\(500 + $0)}" }.joined(separator: "\n")
+                .write(to: s.appendingPathComponent("photos.jsonl"), atomically: true, encoding: .utf8)
+            for f in files { try! (Data("photo \(name)/\(f)".utf8) + Data(count: size)).write(to: dir.appendingPathComponent(f)) }
+            try! JSONSerialization.data(withJSONObject: ["median": 0.5, "flag_below": 0.1, "flagged": [String](), "groups": sets])
+                .write(to: StoryFiles.review(dir))
+            return dir
+        }
+        func state(_ dir: URL, _ name: String) -> (AppState, Recorder, (String) -> String?) {
+            let st = AppState()
+            st.autosave = false
+            st.folder = dir
+            let rec = Recorder(storeURL: root.appendingPathComponent("\(name)/decisions.sqlite")) { _ in }
+            st.recorder = rec
+            Lifecycle.install(state: st, recorder: rec)
+            do { try st.load() } catch { check(false, "load: \(error)") }
+            rec.waitUntilIdle()
+            return (st, rec, { try! DecisionStore(url: root.appendingPathComponent("\(name)/decisions.sqlite")).scalar($0) })
+        }
+        let set1 = ["s1-a.jpg", "s1-b.jpg", "s1-c.jpg"], set2 = ["s2-a.jpg", "s2-b.jpg"]
+        let dir = makeFolder("f1", set1 + set2, sets: [set1, set2])
+        let (st, _, q) = state(dir, "q1")
+        st.keepAll(set1)
+        NotificationCenter.default.post(name: NSApplication.willTerminateNotification, object: NSApp)
+        check(q("SELECT count(*) FROM decisions WHERE step='similar'") == "3", "quit mid-Similar saves the decided set")
+        // quit while a big save is still hashing
+        let names = (0..<300).map { String(format: "p%03d.jpg", $0) }
+        let bigSets = stride(from: 0, to: 300, by: 3).map { Array(names[$0..<$0 + 3]) }
+        let (big, _, q2) = state(makeFolder("big", names, sets: bigSets, size: 2 << 20), "q2")
+        for g in bigSets { big.keepAll(g) }
+        big.step = .flagged
+        NotificationCenter.default.post(name: NSApplication.willTerminateNotification, object: NSApp)
+        check(q2("SELECT count(*) FROM decisions") == "300", "quit waits for the queued save to commit")
+        // Other folder flushes first
+        let (st2, rec2, q4) = state(makeFolder("f2", ["s2-a.jpg", "s2-b.jpg"], sets: [set2]), "q4")
+        st2.keepAll(set2); st2.startOver(); rec2.waitUntilIdle()
+        check(q4("SELECT count(*) FROM decisions WHERE file LIKE 's2-%'") == "2", "Other folder flushes mid-step")
+        // window close
+        let (st3, _, q3) = state(makeFolder("f3", set1, sets: [set1]), "q3")
+        st3.keepAll(set1)
+        // a panel closing (Open Folder…'s) neither saves nor waits for the queue
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        let panel = NSPanel(contentRect: CGRect(x: 0, y: 0, width: 10, height: 10), styleMask: [], backing: .buffered, defer: true)
+        NotificationCenter.default.post(name: NSWindow.willCloseNotification, object: panel)
+        check(q3("SELECT count(*) FROM decisions") == "0", "a panel closing saved: \(q3("SELECT count(*) FROM decisions") ?? "nil") rows")
+        NotificationCenter.default.post(name: NSWindow.willCloseNotification, object: nil)
+        check(q3("SELECT count(*) FROM decisions") == "3", "window close flushes mid-step")
+        // Rescan waits for the queued save before the engine starts (it rewrites embeddings.f32); replay stands in for the engine
+        let (rs, _, q5) = state(makeFolder("big2", names, sets: bigSets, size: 2 << 20), "q5")
+        for g in bigSets { rs.keepAll(g) }
+        rs.replay = true
+        rs.scan()
+        check(q5("SELECT count(*) FROM decisions") == "300", "Rescan waits for the queued save before starting the engine")
+        // --demo-scan: RootView's launch drops the recorder, so demo clicks never reach the store (a folder of no photos
+        // fails at once instead of playing)
+        let demo = AppState()
+        demo.recorder = Recorder(storeURL: root.appendingPathComponent("demo/decisions.sqlite")) { _ in }
+        let empty = root.appendingPathComponent("empty")
+        try! fm.createDirectory(at: empty, withIntermediateDirectories: true)
+        AppState.launch = (empty, true)
+        let host = NSHostingView(rootView: RootView().environment(demo).preferredColorScheme(.dark))
+        host.frame = CGRect(origin: .zero, size: StartScreen.minWindow)
+        let win = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        win.contentView = host
+        host.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        check(AppState.launch == nil && demo.replay && !demo.autosave, "the demo launch didn't run")
+        check(demo.recorder == nil, "--demo-scan keeps the recorder: demo clicks would be saved")
+        check(AppPaths.decisionsStore.path.hasSuffix("Library/Application Support/afterimg/decisions.sqlite"), "store path")
+        try? fm.removeItem(at: root)
+        print(bad == 0 ? "check-quit ok" : "check-quit: \(bad) failed")
+        exit(bad == 0 ? 0 : 1)
+    }
+
     /// `StoryEngine --check-decisions`, part A, the Recorder alone, in a temp folder: SimilarRows, photo_id and its cache,
     /// embeddings copied from embeddings.f32, odd names, skipped files and short embeddings, and the error line. Exits
     /// non-zero on a failure.
@@ -1266,6 +1353,34 @@ extension Snapshot {
             let got = store.rows("SELECT decision, set_top, file FROM decisions WHERE photo_id='\(dupID)'")
             check(got == [["kept", "1", pairTop]], "identical bytes, Keep top score, \(order.map(\.decision)): one row, the kept copy: \(got)")
         }
+
+        // a full save that can't read a file (an ejected card, a sleeping drive) spares that file's earlier row
+        let away = folder.appendingPathComponent("s1-b.jpg.away")
+        var full = save
+        full.scanID = sid + "-full"; full.replace = true
+        rec.saveSimilar(full); idle(rec)
+        try! fm.moveItem(at: folder.appendingPathComponent("s1-b.jpg"), to: away)
+        rec.saveSimilar(full); idle(rec)
+        try! fm.moveItem(at: away, to: folder.appendingPathComponent("s1-b.jpg"))
+        check(store.scalar("SELECT count(*) FROM decisions WHERE file='s1-b.jpg' AND step='similar'") == "1"
+              && store.scalar("SELECT count(*) FROM decisions WHERE file LIKE 's1-%' AND step='similar'") == "3",
+              "a full save with an unreadable file deleted its row: \(store.rows("SELECT file FROM decisions WHERE file LIKE 's1-%'"))")
+        // a file gone for good (deleted in Finder) doesn't stop the replace: a set cleared since is gone, and only the gone
+        // file's row is spared, a quote, a comma and an é in its name
+        let quoted = "it's, \"é\".jpg"
+        for f in [quoted, "cleared.jpg"] { try! Data("photo new \(f)".utf8).write(to: folder.appendingPathComponent(f)) }
+        func one(_ f: String, _ set: Int) -> PendingRow {
+            PendingRow(file: f, decision: "kept", how: "keep_all", setIndex: set, setSize: 1, setTop: true, score: 0.5, emb: nil)
+        }
+        var keepSave = SimilarSave(folder: folder, scanID: sid + "-keep", scorer: "sc", ratio: 0.9, median: 0.5,
+                                   rows: [one(quoted, 0), one("cleared.jpg", 1)], replace: true)
+        rec.saveSimilar(keepSave); idle(rec)
+        try! fm.removeItem(at: folder.appendingPathComponent(quoted))
+        keepSave.rows = [one(quoted, 0)]
+        rec.saveSimilar(keepSave); idle(rec)
+        let keptRows = store.rows("SELECT file FROM decisions WHERE scan_id LIKE '%-keep'")
+        check(keptRows.map { $0.map { Array($0.utf8) } } == [[Array(quoted.utf8)]],
+              "a full save with a file gone: the cleared set's row gone, the gone file's spared: \(keptRows)")
 
         // a write that fails reports the error copy; the next success clears it. Meanwhile a new recorder's init returns
         // at once though its store open waits for the lock (it opens on the queue).
@@ -1373,6 +1488,120 @@ extension Snapshot {
             check(q("SELECT decision||'/'||how FROM decisions WHERE file='s1-weak.jpg'") == "dropped/keep_top", "flushMidStep on Similar images saves")
             again.step = .summary; again.keepAll(set1); again.flushMidStep(); rec.waitUntilIdle()
             check(q("SELECT how FROM decisions WHERE file='s1-weak.jpg'") == "keep_top", "flushMidStep off Similar images saves nothing")
+            // a mid-step save sends only what changed since the last save (or the load), not every decided set again
+            let reload = AppState()
+            reload.autosave = false
+            reload.folder = dir
+            let recD = Recorder(storeURL: root.appendingPathComponent("storeD/decisions.sqlite")) { _ in }
+            reload.recorder = recD
+            load(reload); recD.waitUntilIdle()
+            let dbD = try! DecisionStore(url: root.appendingPathComponent("storeD/decisions.sqlite"))
+            func dRows() -> [[String]] { dbD.rows("SELECT file, decision, how FROM decisions ORDER BY file") }
+            reload.flushMidStep(); recD.waitUntilIdle()
+            check(!reload.decided.isEmpty && dRows().isEmpty && recD.hashCount == 0,
+                  "flush right after load: \(reload.decided.count) decided sets, saved \(dRows()), hashed \(recD.hashCount)")
+            reload.toggle("s1-weak.jpg"); reload.flushMidStep(); recD.waitUntilIdle()
+            check(dRows() == [["s1-weak.jpg", "dropped", "hand"]], "one toggle, then a flush, saves that photo's row only: \(dRows())")
+            // a failed scan (embeddings.f32 half-written) or a running one: a flush saves nothing
+            reload.toggle("s1-b.jpg")
+            for p in [AppState.Phase.failed("x"), .running] {
+                reload.phase = p; reload.flushMidStep(); recD.waitUntilIdle()
+                check(dRows().count == 1, "a flush in \(p) saved: \(dRows())")
+            }
+            reload.phase = .review; reload.flushMidStep(); recD.waitUntilIdle()
+            check(dRows().count == 2, "back in review the change flushes: \(dRows())")
+            // a save queued before a load doesn't touch the new load's unsynced: s1-top.jpg unreadable at that save, a flush
+            // right after the load sends nothing
+            let topD = reload.url("s1-top.jpg"), topDAway = reload.url("s1-top.jpg.away")
+            reload.toggle("s1-top.jpg"); try! fm.moveItem(at: topD, to: topDAway)
+            reload.flushMidStep(); recD.waitUntilIdle()
+            try! fm.moveItem(at: topDAway, to: topD)
+            load(reload); recD.waitUntilIdle(); spin()
+            _ = dbD.scalar("DELETE FROM decisions")
+            reload.flushMidStep(); recD.waitUntilIdle()
+            check(dRows().isEmpty, "a save queued before a load changed the load's unsynced: the flush after it saved \(dRows())")
+
+            // a mid-step save that fails (a store that can't open, a write that throws) or skips a file it can't read: the
+            // next flush sends those files again, and once written they're synced (the flush after sends nothing)
+            let blockerE = root.appendingPathComponent("blockerE"), storeE = blockerE.appendingPathComponent("decisions.sqlite")
+            try! Data("a file".utf8).write(to: blockerE)
+            let retry = AppState()
+            retry.autosave = false
+            retry.folder = makeFolder("review3")
+            let recE = Recorder(storeURL: storeE, busyMillis: 200) { _ in }
+            retry.recorder = recE
+            load(retry); recE.waitUntilIdle()
+            retry.toggle("s1-weak.jpg"); retry.flushMidStep(); recE.waitUntilIdle(); spin()
+            try! fm.removeItem(at: blockerE)
+            retry.flushMidStep(); recE.waitUntilIdle(); spin()
+            let dbE = try! DecisionStore(url: storeE)
+            func eRows() -> [[String]] { dbE.rows("SELECT file, decision, how FROM decisions ORDER BY file") }
+            check(eRows() == [["s1-weak.jpg", "dropped", "hand"]], "a flush after one whose store didn't open sends its rows again: \(eRows())")
+            _ = dbE.scalar("BEGIN IMMEDIATE")        // the store busy past the recorder's 200 ms: its write throws
+            retry.toggle("s1-top.jpg"); retry.flushMidStep(); recE.waitUntilIdle(); spin()
+            _ = dbE.scalar("COMMIT")
+            retry.flushMidStep(); recE.waitUntilIdle(); spin()
+            check(dbE.scalar("SELECT decision||'/'||how FROM decisions WHERE file='s1-top.jpg'") == "dropped/hand",
+                  "a flush after a failed write sends its rows again: \(eRows())")
+            let s2a = retry.url("s2-a.jpg"), s2aAway = retry.url("s2-a.jpg.away")
+            retry.toggle("s2-a.jpg")
+            try! fm.moveItem(at: s2a, to: s2aAway)
+            retry.flushMidStep(); recE.waitUntilIdle(); spin()
+            try! fm.moveItem(at: s2aAway, to: s2a)
+            retry.flushMidStep(); recE.waitUntilIdle(); spin()
+            check(dbE.scalar("SELECT how FROM decisions WHERE file='s2-a.jpg'") == "hand", "a file unreadable at one flush is saved by the next: \(eRows())")
+            _ = dbE.scalar("DELETE FROM decisions")
+            retry.flushMidStep(); recE.waitUntilIdle()
+            check(eRows().isEmpty, "once written, files are synced: the next flush sent \(eRows())")
+
+            // a full save with a file gone (s2-a.jpg), a toggle it saved undone, then a quit flush: the store has the photo's
+            // load value again, not the toggle's
+            let dirF = makeFolder("review4"), storeF = root.appendingPathComponent("storeF/decisions.sqlite")
+            let writer = AppState()
+            writer.folder = dirF
+            load(writer); writer.keepAll(set1); writer.keepAll(["s2-a.jpg", "s2-b.jpg"])   // choices.json: both sets Keep all
+            let und = AppState()
+            und.autosave = false
+            und.folder = dirF
+            let recF = Recorder(storeURL: storeF) { _ in }
+            und.recorder = recF
+            load(und); recF.waitUntilIdle()
+            let umF = UndoManager()
+            umF.groupsByEvent = false
+            und.undo = umF
+            try! fm.removeItem(at: und.url("s2-a.jpg"))
+            umF.beginUndoGrouping(); und.toggle("s1-b.jpg"); umF.endUndoGrouping()
+            und.step = .flagged; recF.waitUntilIdle(); spin()
+            und.step = .groups; umF.undo(); und.flushMidStep(); recF.waitUntilIdle()
+            let dbF = try! DecisionStore(url: storeF)
+            check(dbF.scalar("SELECT decision||'/'||how FROM decisions WHERE file='s1-b.jpg'") == "kept/keep_all",
+                  "an undo after a partly skipped full save is saved by the flush: \(dbF.rows("SELECT file, decision, how FROM decisions ORDER BY file"))")
+
+            // two saves in flight, an undo between them: the store ends as choices.json says. The second save stays queued
+            // behind a lock held by another connection until both are queued.
+            let dirG = makeFolder("review5"), storeG = root.appendingPathComponent("storeG/decisions.sqlite")
+            let fly = AppState()
+            fly.autosave = true
+            fly.folder = dirG
+            let recG = Recorder(storeURL: storeG) { _ in }
+            fly.recorder = recG
+            load(fly); recG.waitUntilIdle()
+            let umG = UndoManager()
+            umG.groupsByEvent = false
+            fly.undo = umG
+            let dbG = try! DecisionStore(url: storeG)
+            umG.beginUndoGrouping(); fly.toggle("s1-b.jpg"); umG.endUndoGrouping()   // dropped/hand
+            fly.flushMidStep(); recG.waitUntilIdle(); spin()                       // written, its completion run
+            _ = dbG.scalar("BEGIN IMMEDIATE")
+            umG.beginUndoGrouping(); fly.toggle("s1-b.jpg"); umG.endUndoGrouping()   // kept/hand
+            fly.flushMidStep(); spin()                                             // queued, held by the lock
+            umG.undo()                                                             // back to dropped/hand
+            fly.flushMidStep()
+            _ = dbG.scalar("COMMIT"); recG.waitUntilIdle()
+            let flyChoices = (try? Data(contentsOf: StoryFiles.choices(dirG))).flatMap { try? JSONDecoder().decode(Choices.self, from: $0) }
+            let want = flyChoices.map { ($0.removed.contains("s1-b.jpg") ? "dropped" : "kept") + "/" + ($0.how?["s1-b.jpg"] ?? "none") }
+            let got = dbG.scalar("SELECT decision||'/'||how FROM decisions WHERE file='s1-b.jpg'")
+            check(want == "dropped/hand" && got == want, "two saves in flight and an undo: store \(got ?? "nil"), choices.json \(want ?? "nil")")
 
             // how per photo (spec): a toggle that decides a set labels the rest untouched; a mid-step save skips untouched
             // rows and never deletes; a full leave-forward replaces this scan's similar rows (an undecided set saves nothing)
@@ -1401,6 +1630,11 @@ extension Snapshot {
             fresh.step = .flagged; recC.waitUntilIdle()
             check(simRows() == [["s2-a.jpg", "kept", "keep_all"], ["s2-b.jpg", "kept", "keep_all"]],
                   "leave-forward after undecide: the set's rows gone, the other set's intact: \(simRows())")
+            fresh.step = .groups; fresh.keepAll(set1); fresh.step = .flagged; recC.waitUntilIdle()
+            try! fm.removeItem(at: fresh.url("s2-a.jpg"))   // deleted in Finder: its row is spared, the replace still runs
+            fresh.step = .groups; fresh.undecide(set1); fresh.step = .flagged; recC.waitUntilIdle()
+            check(simRows() == [["s2-a.jpg", "kept", "keep_all"], ["s2-b.jpg", "kept", "keep_all"]],
+                  "leave-forward after undecide, a file of the other set gone: the set's rows gone, the other set's intact: \(simRows())")
 
             // Review Focus spec 5: the main thread stays free with 1,000 decided photos
             let bigDir = root.appendingPathComponent("big")

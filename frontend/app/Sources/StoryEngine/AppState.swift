@@ -73,6 +73,13 @@ final class AppState {
     private(set) var removedOn: [String: String] = [:]
     /// This scan's row in the store, made at load; nil if review.json had no modification time (no store for this load).
     private var reviewRow: ReviewRow?
+    /// `left` and `how` as of the load or the last save queued (the queue writes in order, so the last queued is what the
+    /// store ends with): a mid-step save sends only photos that differ from it, or are `unsynced`. A save baseline, not
+    /// undo state.
+    private var saved: (left: Set<String>, how: [String: String]) = ([], [:])
+    /// Files a save didn't write (it failed, or couldn't read them), until a later save writes them.
+    private var unsynced: Set<String> = []
+    private var loads = 0   // counts loads: a save queued before a load doesn't touch the new load's unsynced
     var autosave = true          // off for snapshots, which must not write into the folder
     weak var undo: UndoManager?
     private var runTask: Task<Void, Never>?
@@ -94,6 +101,7 @@ final class AppState {
     /// Shows the last review if the folder has one, else scans it.
     func open(_ url: URL) {
         guard phase != .running else { return }     // every way in (menu, drop): a scan can't be stopped
+        flushMidStep()
         loupe = nil                  // a drop or Open Folder while the loupe is open: its photo is not in the new folder
         runTask?.cancel()
         runTask = nil
@@ -112,6 +120,8 @@ final class AppState {
 
     /// Runs the engine on the folder, then shows its review.
     func scan() {
+        flushMidStep()
+        recorder?.waitUntilIdle()      // the engine rewrites embeddings.f32; a queued save still reads rows from it
         guard let folder else { return }
         Warm.cancel()                  // the scan loads the model and ONNX Runtime itself
         runTask?.cancel()
@@ -202,6 +212,9 @@ final class AppState {
         let inSets = Set(r.groups.joined()), undecidedMembers = Set(r.groups.filter { !decided.contains($0) }.joined())
         removedOn = Dictionary(uniqueKeysWithValues: l.map { ($0, savedOn[$0] ?? (inSets.contains($0) ? "similar" : "flagged")) })
         how = savedHow.filter { !undecidedMembers.contains($0.key) }
+        saved = (l, how)
+        unsynced = []
+        loads += 1
         reviewRow = row
         if let row { recorder?.startReview(row) }
         folded = decided
@@ -212,6 +225,7 @@ final class AppState {
     }
 
     func startOver() {
+        flushMidStep()
         runTask?.cancel()
         runTask = nil
         player?.stop()
@@ -337,19 +351,32 @@ final class AppState {
     /// Similar images' decided sets, built here and handed to the recorder, which hashes and saves them off the main thread
     /// (the scan's row first, in case it was lost to a store that didn't open). Nothing without a review, a recorder or
     /// the scan's row. A full save (leaving forward) replaces this scan's similar rows, so a set undecided since is gone;
-    /// a mid-step one only upserts the clicked photos (how isn't untouched).
+    /// a mid-step one only upserts the clicked photos (how isn't untouched) changed since the load or the last save, or an
+    /// earlier save didn't write, and sends nothing if none did (a quit right after opening a folder doesn't re-hash every
+    /// decided set).
     func saveSimilarNow(midStep: Bool = false) {
         guard let recorder, let folder, let review, let reviewRow else { return }
         var rows = SimilarRows.build(review: review, photos: photos, left: left, decided: decided, how: how)
-        if midStep { rows.removeAll { $0.how == "untouched" } }
+        if midStep {
+            rows.removeAll { r in
+                r.how == "untouched" || (!unsynced.contains(r.file)
+                    && left.contains(r.file) == saved.left.contains(r.file) && how[r.file] == saved.how[r.file])
+            }
+            if rows.isEmpty { return }
+        }
+        saved = (left, how)
+        let sent = Set(rows.map(\.file)), load = loads
         recorder.startReview(reviewRow)
         recorder.saveSimilar(SimilarSave(folder: folder, scanID: reviewRow.scanID, scorer: review.scorer, ratio: review.flagRatio,
-                                         median: review.median, rows: rows, replace: !midStep))
+                                         median: review.median, rows: rows, replace: !midStep)) { missed in
+            // what it wrote is synced; what it didn't, the next mid-step save sends again
+            if self.loads == load { self.unsynced.subtract(sent); self.unsynced.formUnion(missed) }
+        }
     }
 
-    /// Leaving part-way (quit, Other folder, Rescan, closing the window): Similar images' clicked photos save now. Phase 2
-    /// adds Flagged.
-    func flushMidStep() { if step == .groups { saveSimilarNow(midStep: true) } }
+    /// Leaving part-way (quit, Other folder, Rescan, closing the window): Similar images' clicked photos save now. Only in
+    /// review: during a scan or after a failed one, embeddings.f32 may be half-written. Phase 2 adds Flagged.
+    func flushMidStep() { if phase == .review && step == .groups { saveSimilarNow(midStep: true) } }
 
     private typealias Choice = (Set<String>, Set<[String]>, [String: String], [String: String])   // left, decided, how, removedOn
 

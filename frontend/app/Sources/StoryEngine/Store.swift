@@ -13,7 +13,8 @@ struct ReviewRow { var scanID, folder, scorer: String; var ratioUsed: Double; va
 enum StoreError: Error, LocalizedError, CustomStringConvertible {
     case open(String), write(String), busy
     var errorDescription: String? {
-        let reason = switch self { case .open(let r), .write(let r): r; case .busy: "the decisions file is busy" }
+        var reason = switch self { case .open(let r), .write(let r): r; case .busy: "the decisions file is busy" }
+        if reason.hasSuffix(".") { reason.removeLast() }   // SQLite's own often ends in one
         return "Couldn't save your decisions: \(reason). It retries at the next step."
     }
     var description: String { errorDescription! }
@@ -73,7 +74,7 @@ final class DecisionStore {
             """)
         putEmbedding = try prepare("INSERT OR IGNORE INTO embeddings(photo_id, scorer, vec) VALUES(?,?,?)")
         putReview = try prepare("INSERT OR IGNORE INTO reviews(scan_id, folder, scorer, ratio_used, started_ts) VALUES(?,?,?,?,?)")
-        dropStep = try prepare("DELETE FROM decisions WHERE step=? AND scan_id=?")
+        dropStep = try prepare("DELETE FROM decisions WHERE step=? AND scan_id=? AND file NOT IN (SELECT value FROM json_each(?))")
     }
 
     deinit {
@@ -82,15 +83,20 @@ final class DecisionStore {
     }
 
     /// One transaction: decisions replace their (photo_id, step), embeddings already stored are kept. All or nothing.
-    /// `replacing`: first delete that scan's rows of that step (a full leave-forward save), in the same transaction.
+    /// `replacing`: first delete that scan's rows of that step (a full leave-forward save), in the same transaction, except
+    /// the rows of `keepFiles` (files it couldn't read, so their earlier rows stay).
     func write(decisions: [DecisionRow], embeddings: [(photoID: String, scorer: String, vec: Data)],
-               replacing: (step: String, scanID: String)? = nil) throws(StoreError) {
+               replacing: (step: String, scanID: String, keepFiles: [String])? = nil) throws(StoreError) {
         // a wrong-size vec stored once would block the real one for good (insert-or-ignore), so the whole batch is refused
         if let e = embeddings.first(where: { $0.vec.count != Self.embeddingBytes }) {
             throw .write("an embedding of \(e.vec.count) bytes, not \(Self.embeddingBytes)")
         }
+        // one JSON array for json_each, so a name with a quote, a comma or any unicode is matched whole
+        let keep: String
+        do { keep = String(decoding: try JSONEncoder().encode(replacing?.keepFiles ?? []), as: UTF8.self) }
+        catch { throw .write(error.localizedDescription) }
         try transaction { () throws(StoreError) in
-            if let r = replacing { try run(dropStep, [r.step, r.scanID]) }
+            if let r = replacing { try run(dropStep, [r.step, r.scanID, keep]) }
             for (n, d) in decisions.enumerated() {
                 try run(putDecision, [d.photoID, d.step, d.decision, d.how, d.folder, d.file, d.scanID, d.scorer, d.ratioUsed,
                                       d.score, d.median, d.x, d.setIndex, d.setSize, d.setTop.map { $0 ? 1 : 0 }, d.ts])

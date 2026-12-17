@@ -50,6 +50,7 @@ struct RootView: View {
                 AppState.launch = nil
                 state.replay = l.replay
                 state.autosave = !l.replay        // a replay writes nothing into the folder
+                if l.replay { state.recorder = nil }   // nor into the decisions store: demo clicks aren't training data
                 state.folder = l.folder
                 state.scan()
             }
