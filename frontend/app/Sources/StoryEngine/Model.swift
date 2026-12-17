@@ -7,11 +7,23 @@ import Foundation
 struct Review: Decodable {
     let median: Double
     let flagBelow: Double
+    var flagRatio = 0.9     // the cut as a share of the median; old files and test fixtures: 0.9
+    var scorer = "clipiqa+-rn50/768"   // which model scored; old files and test fixtures: this one
     let flagged: [String]   // lowest score first
     let groups: [[String]]  // near-copies; photos with no near-copy aren't listed
 
     enum CodingKeys: String, CodingKey {
-        case median, flagBelow = "flag_below", flagged, groups
+        case median, flagBelow = "flag_below", flagRatio = "flag_ratio", scorer, flagged, groups
+    }
+}
+
+extension Review {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(median: try c.decode(Double.self, forKey: .median), flagBelow: try c.decode(Double.self, forKey: .flagBelow),
+                  flagRatio: try c.decodeIfPresent(Double.self, forKey: .flagRatio) ?? 0.9,
+                  scorer: try c.decodeIfPresent(String.self, forKey: .scorer) ?? "clipiqa+-rn50/768",
+                  flagged: try c.decode([String].self, forKey: .flagged), groups: try c.decode([[String]].self, forKey: .groups))
     }
 }
 
@@ -21,7 +33,7 @@ extension Review {
     /// This review with its close calls flagged too, after the photos under the cut (the owner, 2026-12-15: the ones just
     /// above the cut are flagged and shown like the rest). Apply once: on its result closeCalls would find the next ones.
     func flaggingCloseCalls(_ scores: [String: Double]) -> Review {
-        Review(median: median, flagBelow: flagBelow, flagged: flagged + closeCalls(scores), groups: groups)
+        Review(median: median, flagBelow: flagBelow, flagRatio: flagRatio, scorer: scorer, flagged: flagged + closeCalls(scores), groups: groups)
     }
 
     func closeCalls(_ scores: [String: Double]) -> [String] {
@@ -38,6 +50,7 @@ struct PhotoInfo: Decodable, Equatable {
     let score: Double?
     let w: Int?
     let h: Int?
+    var emb: Int? = nil   // row in the embeddings file
 }
 
 /// What the person decided, written to .story/choices.json. Nothing is deleted from disk.
@@ -53,6 +66,8 @@ struct Choices: Codable, Equatable {
     var flagged: [Flag]
     var groups: [Group]
     var removed: [String]   // every photo removed, sorted
+    var removedOn: [String: String]? = nil   // removed file -> "similar" / "flagged"
+    var how: [String: String]? = nil         // file of a decided set or toggled -> "hand" / "keep_all" / "keep_top" / "untouched"
 }
 
 extension Choices.Group {
@@ -69,10 +84,11 @@ enum StoryFiles {
     /// A finished run: review.json is there and newer than photos.jsonl (the engine writes it last). A run stopped part way,
     /// say a Rescan when the app quit, leaves photos.jsonl newer than the old review.json: the folder is scanned again.
     static func finished(_ folder: URL) -> Bool {
-        func modified(_ url: URL) -> Date? { (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date }
         guard let r = modified(review(folder)), let p = modified(photos(folder)) else { return false }
         return r >= p
     }
+    /// A file's modification time; nil if it can't be read.
+    static func modified(_ url: URL) -> Date? { (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date }
     static func photos(_ folder: URL) -> URL { dir(folder).appendingPathComponent("photos.jsonl") }
     static func choices(_ folder: URL) -> URL { dir(folder).appendingPathComponent("choices.json") }
 

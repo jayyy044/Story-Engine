@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import SwiftUI
 
 /// Renders each screen offscreen to a PNG, with real data from a folder that the
@@ -688,6 +689,20 @@ extension Snapshot {
     @MainActor static func checkChoices() {
         var bad = 0
         func check(_ ok: Bool, _ what: String) { if !ok { bad += 1; print("FAIL", what) } }
+        // new-format review.json fields, and their fallbacks
+        let r1 = try! JSONDecoder().decode(Review.self, from: Data(#"{"median":0.5,"flag_below":0.45,"flag_ratio":0.85,"scorer":"x/1","flagged":[],"groups":[]}"#.utf8))
+        check(r1.flagRatio == 0.85 && r1.scorer == "x/1", "review.json flag_ratio and scorer decode")
+        let r0 = try! JSONDecoder().decode(Review.self, from: Data(#"{"median":0.5,"flag_below":0.45,"flagged":[],"groups":[]}"#.utf8))
+        check(r0.flagRatio == 0.9 && r0.scorer == "clipiqa+-rn50/768", "old review.json falls back to 0.9 and the default scorer")
+        // photos.jsonl emb
+        let pInfo = try! JSONDecoder().decode(PhotoInfo.self, from: Data(#"{"file":"a.jpg","type":"JPEG","score":0.5,"emb":7}"#.utf8))
+        check(pInfo.emb == 7, "PhotoInfo.emb decodes")
+        // choices.json round-trip with the new optional maps, and an old file without them
+        let c0 = Choices(flagged: [], groups: [], removed: ["a.jpg"], removedOn: ["a.jpg": "similar"], how: ["a.jpg": "keep_top"])
+        let rt = try! JSONDecoder().decode(Choices.self, from: try! JSONEncoder().encode(c0))
+        check(rt.removedOn == ["a.jpg": "similar"] && rt.how == ["a.jpg": "keep_top"], "choices.json keeps removedOn and how")
+        let oldC = try! JSONDecoder().decode(Choices.self, from: Data(#"{"flagged":[],"groups":[],"removed":[]}"#.utf8))
+        check(oldC.removedOn == nil && oldC.how == nil, "old choices.json decodes without the new maps")
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("afterimg-choices-\(UUID().uuidString)")
         let s = dir.appendingPathComponent(".story")
         try! FileManager.default.createDirectory(at: s, withIntermediateDirectories: true)
@@ -1006,4 +1021,449 @@ extension Snapshot {
         print(bad == 0 ? "check-loupe ok" : "check-loupe: \(bad) failed")
         exit(bad == 0 ? 0 : 1)
     }
+}
+
+// MARK: the decisions store
+extension Snapshot {
+    nonisolated fileprivate static func storeRow(id: String, decision: String = "kept") -> DecisionRow {
+        DecisionRow(photoID: id, step: "similar", decision: decision, how: "keep_top", folder: "/f", file: "\(id).jpg", scanID: "/f@1",
+                    scorer: "sc", ratioUsed: 0.9, score: 0.5, median: 0.5, x: 1, setIndex: 0, setSize: 2, setTop: true, ts: 1)
+    }
+
+    /// `StoryEngine --store-crash-child <path>` (checks only, run by checkStore): 500 rows into one transaction, then SIGKILL
+    /// before its COMMIT.
+    nonisolated static func storeCrashChild(_ url: URL) -> Never {
+        let s = try! DecisionStore(url: url)
+        s.beforeCommit = { print("store-crash-child: 500 rows in, killed before COMMIT"); fflush(stdout); kill(getpid(), SIGKILL) }
+        try! s.write(decisions: (0..<500).map { storeRow(id: "c\($0)") }, embeddings: [])
+        print("store-crash-child: not killed")
+        exit(1)
+    }
+
+    /// `StoryEngine --check-store`: DecisionStore in temp folders: its schema and pragmas, replace and ignore, a failing batch
+    /// rolled back whole, a corrupt file renamed aside, the busy timeout, and a writer killed mid-transaction. Exits non-zero
+    /// on a failure.
+    nonisolated static func checkStore() {
+        var bad = 0
+        func check(_ ok: Bool, _ what: String) { if !ok { bad += 1; print("FAIL", what) } }
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("check-store-\(UUID().uuidString)")
+        func store(_ name: String) -> URL {
+            let d = root.appendingPathComponent(name)
+            try! fm.createDirectory(at: d, withIntermediateDirectories: true)
+            return d.appendingPathComponent("decisions.sqlite")
+        }
+        func dirListing(_ u: URL) -> [String] { (try? fm.contentsOfDirectory(atPath: u.deletingLastPathComponent().path)) ?? [] }
+        func row(id: String, decision: String = "kept") -> DecisionRow { storeRow(id: id, decision: decision) }
+        // embeddings are 1,024 float32s (4,096 bytes)
+        let vecA = Data((0..<4096).map { UInt8($0 % 251) }), vecB = Data(repeating: 0x02, count: 4096), vecC = Data(repeating: 0xC3, count: 4096)
+        do {
+            // schema and pragmas
+            let s = try DecisionStore(url: store("main"))
+            check(s.corruptNotice == nil, "a new store has a corrupt notice")
+            check(s.scalar("PRAGMA journal_mode") == "wal", "WAL")
+            check(s.scalar("PRAGMA synchronous") == "2", "synchronous FULL")
+            check(s.scalar("PRAGMA user_version") == "1", "user_version 1")
+            check(s.scalar("SELECT count(*) FROM sqlite_master WHERE name='decisions_scorer_step'") == "1", "index exists")
+            // the same (photo_id, step) again replaces; the same embedding again is ignored
+            try s.write(decisions: [row(id: "p1", decision: "kept")], embeddings: [("p1", "sc", vecA)])
+            try s.write(decisions: [row(id: "p1", decision: "dropped")], embeddings: [("p1", "sc", vecB)])
+            check(s.scalar("SELECT decision FROM decisions WHERE photo_id='p1'") == "dropped", "row replaced")
+            check(s.scalar("SELECT count(*) FROM decisions") == "1", "one row per photo and step")
+            check(s.scalar("SELECT hex(vec) FROM embeddings WHERE photo_id='p1'") == vecA.hexUpper, "embedding insert-or-ignore keeps the first")
+            let cols = "SELECT step, file, ratio_used, x, set_index, set_size, set_top, ts FROM decisions"
+            check(s.rows(cols) == [["similar", "p1.jpg", "0.9", "1.0", "0", "2", "1", "1"]], "columns round-trip: \(s.rows(cols))")
+            // a failing batch commits nothing (the checks-only failAfterRows throws inside the transaction after 1 row)
+            s.failAfterRows = 1
+            check((try? s.write(decisions: [row(id: "p2"), row(id: "p3")], embeddings: [])) == nil, "bad batch throws")
+            s.failAfterRows = nil
+            check(s.scalar("SELECT count(*) FROM decisions WHERE photo_id='p2'") == "0", "bad batch rolled back whole")
+            try s.write(decisions: [row(id: "p4")], embeddings: [])
+            check(s.scalar("SELECT count(*) FROM decisions") == "2", "the store writes again after a rolled-back batch")
+            // an embedding that isn't 4,096 bytes fails its whole batch, so it can't block the real one (insert-or-ignore)
+            check((try? s.write(decisions: [row(id: "p5")], embeddings: [("p5", "sc", Data(count: 4095))])) == nil, "a 4,095-byte embedding throws")
+            check((try? s.write(decisions: [row(id: "p5")], embeddings: [("p5", "sc", Data())])) == nil, "an empty embedding throws")
+            check(s.scalar("SELECT count(*) FROM decisions") == "2" && s.scalar("SELECT count(*) FROM embeddings WHERE photo_id='p5'") == "0",
+                  "a batch with a wrong-size embedding committed: \(s.rows("SELECT photo_id, length(vec) FROM embeddings"))")
+            try s.write(decisions: [row(id: "p5")], embeddings: [("p5", "sc", vecC)])
+            check(s.scalar("SELECT hex(vec) FROM embeddings WHERE photo_id='p5'") == vecC.hexUpper, "the real embedding after a rejected one")
+            // reviews: INSERT OR IGNORE keeps the first
+            try s.startReview(ReviewRow(scanID: "/f@1", folder: "/f", scorer: "sc", ratioUsed: 0.9, startedTS: 10))
+            try s.startReview(ReviewRow(scanID: "/f@1", folder: "/g", scorer: "sc", ratioUsed: 0.9, startedTS: 20))
+            check(s.rows("SELECT folder, started_ts, finished_ts, fitted FROM reviews") == [["/f", "10", "NULL", "0"]], "review insert-or-ignore: \(s.rows("SELECT * FROM reviews"))")
+        } catch { check(false, "main store: \(error)") }
+        do {
+            // corrupt file: renamed aside, fresh store, notice set
+            let url2 = store("corrupt")
+            try! Data("not a database".utf8).write(to: url2)
+            try! Data("junk wal".utf8).write(to: URL(fileURLWithPath: url2.path + "-wal"))
+            let s2 = try DecisionStore(url: url2)
+            check(s2.corruptNotice != nil, "corrupt notice")
+            check(dirListing(url2).contains { $0.hasPrefix("decisions.corrupt-") }, "corrupt file kept beside")
+            let aside = dirListing(url2).filter { $0.hasPrefix("decisions.corrupt-") }.sorted()
+            check(aside.first?.hasSuffix(".sqlite") == true && aside.contains(aside[0] + "-wal"), "renamed aside with its -wal: \(aside)")
+            check(aside.first.flatMap { try? String(contentsOf: url2.deletingLastPathComponent().appendingPathComponent($0), encoding: .utf8) } == "not a database", "the corrupt file's bytes are kept")
+            check(s2.scalar("PRAGMA user_version") == "1" && s2.scalar("PRAGMA quick_check") == "ok", "the fresh store after a corrupt one")
+            let again = try DecisionStore(url: url2)
+            check(again.corruptNotice == nil, "a healthy store reopened got a corrupt notice")
+        } catch { check(false, "corrupt store: \(error)") }
+        do {
+            // a full save replaces its scan's rows of that step in the same transaction; a refused or failed batch deletes
+            // nothing; other steps, other scans and embeddings stay
+            let s = try DecisionStore(url: store("replace"))
+            var flagged = row(id: "f1"), otherScan = row(id: "o1")
+            flagged.step = "flagged"; otherScan.scanID = "/f@2"
+            try s.write(decisions: [row(id: "r1"), row(id: "r2"), flagged, otherScan], embeddings: [("r1", "sc", vecA)])
+            func ids() -> String? { s.scalar("SELECT group_concat(photo_id) FROM (SELECT photo_id FROM decisions ORDER BY photo_id)") }
+            let replacing = (step: "similar", scanID: "/f@1")
+            check((try? s.write(decisions: [row(id: "r3")], embeddings: [("r3", "sc", Data(count: 4095))], replacing: replacing)) == nil
+                  && ids() == "f1,o1,r1,r2", "a refused batch (bad embedding size) deletes nothing: \(ids() ?? "nil")")
+            s.failAfterRows = 1
+            check((try? s.write(decisions: [row(id: "r3"), row(id: "r4")], embeddings: [], replacing: replacing)) == nil
+                  && ids() == "f1,o1,r1,r2", "a failed batch deletes nothing: \(ids() ?? "nil")")
+            s.failAfterRows = nil
+            try s.write(decisions: [row(id: "r3")], embeddings: [], replacing: replacing)
+            check(ids() == "f1,o1,r3" && s.scalar("SELECT count(*) FROM embeddings") == "1",
+                  "a full save replaces its scan's rows of that step only, embeddings kept: \(ids() ?? "nil")")
+        } catch { check(false, "replace: \(error)") }
+        do {
+            // busy: a second connection holding a write lock for 200 ms, with a 1,000 ms timeout, succeeds; held past 300 ms
+            // with a 100 ms timeout throws .busy
+            let url4 = store("busy")
+            nonisolated(unsafe) let holder = try DecisionStore(url: url4)   // its COMMIT comes from another thread
+            let patient = try DecisionStore(url: url4, busyMillis: 1000), hasty = try DecisionStore(url: url4, busyMillis: 100)
+            _ = holder.scalar("BEGIN IMMEDIATE")
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) { _ = holder.scalar("COMMIT") }
+            let t0 = Date()
+            do { try patient.write(decisions: [row(id: "b1")], embeddings: []) } catch { check(false, "a 200 ms lock with a 1,000 ms timeout: \(error)") }
+            check(Date().timeIntervalSince(t0) > 0.15, "the write didn't wait for the lock (\(Date().timeIntervalSince(t0)) s)")
+            _ = holder.scalar("BEGIN IMMEDIATE")
+            let t1 = Date()
+            var got: StoreError?
+            do { try hasty.write(decisions: [row(id: "b2")], embeddings: []) } catch { got = error }
+            if case .busy? = got {} else { check(false, "a held lock with a 100 ms timeout: \(String(describing: got)), want .busy") }
+            check(Date().timeIntervalSince(t1) < 0.3, "gave up after \(Date().timeIntervalSince(t1)) s")
+            Thread.sleep(forTimeInterval: 0.3 - Date().timeIntervalSince(t1))
+            _ = holder.scalar("COMMIT")
+            check(holder.scalar("SELECT group_concat(photo_id) FROM decisions") == "b1", "busy rows: \(holder.scalar("SELECT group_concat(photo_id) FROM decisions") ?? "nil")")
+        } catch { check(false, "busy store: \(error)") }
+        do {
+            // kill mid-transaction: the child writes 500 rows inside BEGIN IMMEDIATE and SIGKILLs itself before COMMIT
+            let url3 = store("killed")
+            let child = Process(), out = Pipe()
+            child.executableURL = URL(fileURLWithPath: Bundle.main.executablePath ?? CommandLine.arguments[0])
+            child.arguments = ["--store-crash-child", url3.path]
+            child.standardOutput = out
+            try child.run()
+            child.waitUntilExit()
+            let said = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            check(child.terminationReason == .uncaughtSignal, "child was killed")
+            check(child.terminationStatus == SIGKILL && said.contains("500 rows in"), "the child: signal \(child.terminationStatus), said \(said)")
+            let s3 = try DecisionStore(url: url3)
+            check(s3.corruptNotice == nil && !dirListing(url3).contains { $0.contains("corrupt") }, "the killed store was set aside as corrupt")
+            check(s3.scalar("PRAGMA quick_check") == "ok" && s3.scalar("SELECT count(*) FROM decisions") == "0", "kill mid-transaction: store consistent, nothing half-written")
+        } catch { check(false, "kill mid-transaction: \(error)") }
+        try? fm.removeItem(at: root)
+        print(bad == 0 ? "check-store ok" : "check-store: \(bad) failed")
+        exit(bad == 0 ? 0 : 1)
+    }
+}
+
+// MARK: the decisions recorder
+extension Snapshot {
+    /// `StoryEngine --check-decisions`, part A, the Recorder alone, in a temp folder: SimilarRows, photo_id and its cache,
+    /// embeddings copied from embeddings.f32, odd names, skipped files and short embeddings, and the error line. Exits
+    /// non-zero on a failure.
+    @MainActor static func checkDecisions() {
+        var bad = 0
+        func check(_ ok: Bool, _ what: String) { if !ok { bad += 1; print("FAIL", what) } }
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("check-decisions-\(UUID().uuidString)")
+        let folder = root.appendingPathComponent("it's \"café\" 🎉")
+        try! fm.createDirectory(at: StoryFiles.dir(folder), withIntermediateDirectories: true)
+        func sha256Hex(of d: Data) -> String { SHA256.hash(data: d).map { String(format: "%02x", $0) }.joined() }
+        func idle(_ r: Recorder) { r.waitUntilIdle(); RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }   // and onError's calls on main
+        // embeddings.f32: 7 whole rows, then 100 bytes of an 8th (an interrupted scan)
+        func embRow(_ i: Int) -> Data { Data((0..<DecisionStore.embeddingBytes).map { UInt8(($0 * 7 + i * 13) % 256) }) }
+        func embRowHex(_ i: Int) -> String { embRow(i).hexUpper }
+        try! ((0..<7).reduce(Data()) { $0 + embRow($1) } + embRow(7).prefix(100))
+            .write(to: StoryFiles.dir(folder).appendingPathComponent("embeddings.f32"))
+        // photos: s1-top.jpg is 2.5 MiB, so it is hashed in several chunks; IMG_1 copy.jpg has IMG_1.jpg's bytes; gone.jpg
+        // isn't on disk; failed.jpg has no score
+        let odd = "it's \"x\" 🎉.jpg"
+        let list: [(String, Double?, Int?)] = [
+            ("s1-top.jpg", 0.8, 2), ("s1-b.jpg", 0.6, 0), ("s1-weak.jpg", 0.4, 1),
+            ("IMG_1.jpg", 0.5, 3), ("IMG_1 copy.jpg", 0.5, 4), (odd, 0.5, 5), ("gone.jpg", 0.5, 6), ("late.jpg", 0.5, 7),
+            ("past.jpg", 0.5, 1000), ("noemb.jpg", 0.5, nil), ("failed.jpg", nil, nil)]
+        let ph = Dictionary(uniqueKeysWithValues: list.map { ($0.0, PhotoInfo(file: $0.0, type: "JPEG", score: $0.1, w: 1, h: 1, emb: $0.2)) })
+        let topBytes = Data((0..<(5 << 19)).map { UInt8($0 % 253) })
+        func bytes(_ f: String) -> Data { f == "s1-top.jpg" ? topBytes : Data("photo \(f == "IMG_1 copy.jpg" ? "IMG_1.jpg" : f)".utf8) }
+        for (f, _, _) in list where f != "gone.jpg" { try! bytes(f).write(to: folder.appendingPathComponent(f)) }
+        let set1 = ["s1-top.jpg", "s1-b.jpg", "s1-weak.jpg"]
+        let set2 = ["IMG_1.jpg", "IMG_1 copy.jpg", odd, "gone.jpg", "late.jpg", "past.jpg", "noemb.jpg", "failed.jpg"]
+        let rv = Review(median: 0.5, flagBelow: 0.45, flagRatio: 0.9, scorer: "sc", flagged: [], groups: [set1, set2])
+        let topID = sha256Hex(of: topBytes), dupID = sha256Hex(of: bytes("IMG_1.jpg")), lateID = sha256Hex(of: bytes("late.jpg"))
+
+        // SimilarRows, pure
+        let rows = SimilarRows.build(review: rv, photos: ph, left: ["s1-b.jpg", "s1-weak.jpg"], decided: [set1], how: [:])
+        check(rows.count == 3 && rows.allSatisfy { $0.setIndex == 0 && $0.setSize == 3 }, "decided set 1 only, all members")
+        check(rows.first { $0.file == "s1-top.jpg" }!.setTop && rows.first { $0.file == "s1-top.jpg" }!.decision == "kept", "top kept")
+        check(rows.allSatisfy { $0.how == "keep_top" }, "derived how: only top kept gives keep_top")
+        check(SimilarRows.build(review: rv, photos: ph, left: [], decided: [], how: [:]).isEmpty, "undecided sets save nothing")
+        let rows2 = SimilarRows.build(review: rv, photos: ph, left: [], decided: [set2], how: ["IMG_1 copy.jpg": "hand"])
+        check(rows2.count == 7 && !rows2.contains { $0.file == "failed.jpg" } && rows2.allSatisfy { $0.setIndex == 1 && $0.setSize == 8 },
+              "every scored member of set 2: \(rows2.map(\.file))")
+        check(rows2.allSatisfy { $0.how == ($0.file == "IMG_1 copy.jpg" ? "hand" : "keep_all") }, "a photo's own how, else all kept gives keep_all")
+        let sid = scanID(folder: folder, reviewModified: Date(timeIntervalSince1970: 1_700_000_000.1234))
+        check(sid == folder.path + "@1700000000123", "scan_id is the path @ Unix ms: \(sid)")
+
+        // the recorder: rows saved with their photo_id and embedding
+        let storeURL = root.appendingPathComponent("store/decisions.sqlite")
+        var msgs: [String?] = []
+        let rec = Recorder(storeURL: storeURL, busyMillis: 200) { msgs.append($0) }
+        let save = SimilarSave(folder: folder, scanID: sid, scorer: "sc", ratio: 0.9, median: 0.5, rows: rows)
+        rec.startReview(ReviewRow(scanID: sid, folder: folder.path, scorer: "sc", ratioUsed: 0.9, startedTS: 1))
+        rec.saveSimilar(save); idle(rec)
+        check(msgs == [nil, nil], "each success reports nil: \(msgs)")
+        let store = try! DecisionStore(url: storeURL)
+        check(store.scalar("SELECT count(*) FROM reviews WHERE scan_id='\(sid.replacingOccurrences(of: "'", with: "''"))'") == "1", "review row")
+        check(store.scalar("SELECT count(*) FROM decisions WHERE step='similar'") == "3", "3 rows written")
+        check(store.scalar("SELECT photo_id FROM decisions WHERE file='s1-top.jpg'") == sha256Hex(of: topBytes), "photo_id is SHA-256 of the bytes")
+        check(store.scalar("SELECT hex(vec) FROM embeddings WHERE photo_id='\(topID)'") == embRowHex(2), "embedding equals its embeddings.f32 row")
+        let cols = "SELECT decision, how, scorer, ratio_used, score, median, x, set_index, set_size, set_top FROM decisions WHERE file='s1-weak.jpg'"
+        check(store.rows(cols) == [["dropped", "keep_top", "sc", "0.9", "0.4", "0.5", "0.8", "0", "3", "0"]], "columns: \(store.rows(cols))")
+        let ts = Int(store.scalar("SELECT ts FROM decisions WHERE file='s1-weak.jpg'") ?? "") ?? 0
+        check(abs(ts - Int(Date().timeIntervalSince1970)) < 10, "ts is now in Unix seconds: \(ts)")
+        let before = rec.hashCount; rec.saveSimilar(save); rec.waitUntilIdle()
+        check(before == 3 && rec.hashCount == before, "re-save hits the hash cache (\(before) then \(rec.hashCount))")
+
+        // set 2: identical bytes, odd names, a missing file, a short or missing embedding
+        rec.saveSimilar(SimilarSave(folder: folder, scanID: sid, scorer: "sc", ratio: 0.9, median: 0.5, rows: rows2)); idle(rec)
+        // Review Focus 2: identical bytes in one set
+        check(store.scalar("SELECT count(*) FROM decisions WHERE photo_id='\(dupID)'") == "1", "duplicate bytes: one row, no constraint error")
+        // Review Focus 3: odd names
+        // URL.path gives the folder's é decomposed (e + U+0301), so the pattern is too; Swift's == ignores that, so bytes are compared
+        let cafe = "café".decomposedStringWithCanonicalMapping
+        check(store.scalar("SELECT count(*) FROM decisions WHERE folder LIKE '%\(cafe)%' AND file='it''s \"x\" 🎉.jpg'") == "1", "odd names round-trip")
+        check(store.scalar("SELECT folder FROM decisions WHERE file='it''s \"x\" 🎉.jpg'").map { Array($0.utf8) } == Array(folder.path.utf8)
+              && store.scalar("SELECT file FROM decisions WHERE photo_id='\(sha256Hex(of: bytes(odd)))'").map { Array($0.utf8) } == Array(odd.utf8),
+              "odd folder and file names byte-exact")
+        check(store.scalar("SELECT hex(vec) FROM embeddings WHERE photo_id='\(sha256Hex(of: bytes(odd)))'") == embRowHex(5), "odd name's embedding")
+        // Review Focus 5 and the spec: a missing file skips its row; a short embeddings.f32 skips only the embedding
+        check(store.scalar("SELECT count(*) FROM decisions WHERE file='gone.jpg'") == "0", "unreadable file skipped, rest saved")
+        check(store.scalar("SELECT count(*) FROM decisions WHERE set_index=1") == "5", "set 2's other rows saved")
+        check(store.scalar("SELECT count(*) FROM decisions WHERE file='late.jpg'") == "1" && store.scalar("SELECT count(*) FROM embeddings WHERE photo_id='\(lateID)'") == "0", "short embeddings.f32: decision kept, embedding skipped")
+        check(store.scalar("SELECT count(*) FROM decisions WHERE file IN ('past.jpg', 'noemb.jpg')") == "2" && store.scalar("SELECT count(*) FROM embeddings") == "5",
+              "an emb past the end or none: decision kept, no embedding: \(store.rows("SELECT photo_id, length(vec) FROM embeddings"))")
+        check(msgs.last == .some(nil), "set 2 saved without an error: \(msgs)")
+        // Review Focus 2, Keep top score on identical bytes: the tied score makes one copy the top (kept) and the other
+        // dropped; the one stored row is the kept one, whichever comes last in the batch
+        let pair = ["IMG_1.jpg", "IMG_1 copy.jpg"], pairReview = Review(median: 0.5, flagBelow: 0.45, flagged: [], groups: [pair])
+        let pairTop = SimilarRows.build(review: pairReview, photos: ph, left: [], decided: [pair], how: [:]).first { $0.setTop }!.file
+        let keepTop = SimilarRows.build(review: pairReview, photos: ph, left: Set(pair).subtracting([pairTop]), decided: [pair], how: [:])
+        for order in [keepTop, Array(keepTop.reversed())] {
+            rec.saveSimilar(SimilarSave(folder: folder, scanID: sid, scorer: "sc", ratio: 0.9, median: 0.5, rows: order)); idle(rec)
+            let got = store.rows("SELECT decision, set_top, file FROM decisions WHERE photo_id='\(dupID)'")
+            check(got == [["kept", "1", pairTop]], "identical bytes, Keep top score, \(order.map(\.decision)): one row, the kept copy: \(got)")
+        }
+
+        // a write that fails reports the error copy; the next success clears it. Meanwhile a new recorder's init returns
+        // at once though its store open waits for the lock (it opens on the queue).
+        msgs = []
+        _ = store.scalar("BEGIN IMMEDIATE")
+        let t0 = Date()
+        let waiting = Recorder(storeURL: storeURL, busyMillis: 2000) { _ in }
+        check(Date().timeIntervalSince(t0) < 0.05, "init blocked the caller on the store open (\(Date().timeIntervalSince(t0)) s)")
+        rec.saveSimilar(save); idle(rec)
+        _ = store.scalar("COMMIT")
+        waiting.waitUntilIdle()
+        check(msgs.count == 1 && msgs[0]?.hasPrefix("Couldn't save your decisions: the decisions file is busy") == true, "busy write reported: \(msgs)")
+        rec.saveSimilar(save); idle(rec)
+        check(msgs.count == 2 && msgs[1] == nil, "the next success clears the line: \(msgs)")
+
+        // a store that can't open (its folder is a file) reports the error copy at init and again at each job, and saves nothing
+        let blocker = root.appendingPathComponent("blocker")
+        try! Data("a file".utf8).write(to: blocker)
+        var openMsgs: [String?] = []
+        let broken = Recorder(storeURL: blocker.appendingPathComponent("decisions.sqlite")) { openMsgs.append($0) }
+        broken.saveSimilar(save); idle(broken)
+        check(openMsgs.count == 2 && openMsgs.allSatisfy { $0?.hasPrefix("Couldn't save your decisions:") == true }, "open failure reported: \(openMsgs)")
+
+        // a damaged store: renamed aside, and its notice reported once, by the first job that succeeds
+        let junk = root.appendingPathComponent("junk/decisions.sqlite")
+        try! fm.createDirectory(at: junk.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try! Data("not a database".utf8).write(to: junk)
+        var junkMsgs: [String?] = []
+        let damaged = Recorder(storeURL: junk) { junkMsgs.append($0) }
+        damaged.startReview(ReviewRow(scanID: sid, folder: folder.path, scorer: "sc", ratioUsed: 0.9, startedTS: 1))
+        damaged.saveSimilar(save); idle(damaged)
+        check(junkMsgs == [DecisionStore.corruptCopy, nil], "corrupt notice once: \(junkMsgs)")
+
+        // part B: AppState with a recorder on a temp store: how, removedOn, the leave-forward save, the review row, the error line
+        do {
+            func load(_ a: AppState) { do { try a.load() } catch { check(false, "load: \(error)") } }
+            func spin() { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }   // onError's calls on main
+            func makeFolder(_ name: String) -> URL {
+                let dir = root.appendingPathComponent(name), s = StoryFiles.dir(dir)
+                try! fm.createDirectory(at: s, withIntermediateDirectories: true)
+                let pl = [("blur.jpg", 0.2), ("s1-b.jpg", 0.62), ("s1-top.jpg", 0.81), ("s1-weak.jpg", 0.31), ("s2-a.jpg", 0.7),
+                          ("s2-b.jpg", 0.66), ("solo.jpg", 0.75)]
+                try! (pl.map { "{\"file\": \"\($0.0)\", \"type\": \"JPEG\", \"score\": \($0.1)}" }.joined(separator: "\n") + "\n")
+                    .write(to: s.appendingPathComponent("photos.jsonl"), atomically: true, encoding: .utf8)
+                for (f, _) in pl { try! Data("photo \(f)".utf8).write(to: dir.appendingPathComponent(f)) }
+                try! #"{"median": 0.62, "flag_below": 0.4, "flagged": ["blur.jpg", "s1-weak.jpg"], "groups": [["s1-b.jpg", "s1-top.jpg", "s1-weak.jpg"], ["s2-a.jpg", "s2-b.jpg"]]}"#
+                    .write(to: StoryFiles.review(dir), atomically: true, encoding: .utf8)
+                return dir
+            }
+            let dir = makeFolder("review"), reviewJSON = StoryFiles.review(dir)
+            func touchReviewJSON() {
+                try! fm.setAttributes([.modificationDate: StoryFiles.modified(reviewJSON)!.addingTimeInterval(1)], ofItemAtPath: reviewJSON.path)
+            }
+            let set1 = ["s1-b.jpg", "s1-top.jpg", "s1-weak.jpg"]
+            let storeB = root.appendingPathComponent("storeB/decisions.sqlite")
+            let st = AppState()
+            st.autosave = true
+            st.folder = dir
+            let rec = Recorder(storeURL: storeB) { [weak st] in st?.storeError = $0 }
+            st.recorder = rec
+            load(st); rec.waitUntilIdle()
+            let db = try! DecisionStore(url: storeB)
+            func q(_ sql: String) -> String? { db.scalar(sql) }
+            let sid0 = scanID(folder: dir, reviewModified: StoryFiles.modified(reviewJSON)!)
+            check(db.rows("SELECT scan_id, folder, scorer, ratio_used FROM reviews") == [[sid0, dir.path, "clipiqa+-rn50/768", "0.9"]],
+                  "review row from review.json's mtime: \(db.rows("SELECT scan_id, folder, scorer, ratio_used FROM reviews"))")
+
+            st.keepOnlyTop(set1); st.step = .flagged; rec.waitUntilIdle()
+            check(q("SELECT count(*) FROM decisions WHERE step='similar'") == "3", "leave-forward saves decided set 1")
+            check(q("SELECT count(*) FROM decisions WHERE file LIKE 's2-%'") == "0", "undecided set 2 not saved")
+            check(q("SELECT how FROM decisions WHERE file='s1-b.jpg'") == "keep_top", "how keep_top")
+            check(q("SELECT count(DISTINCT scan_id) FROM decisions") == "1" && q("SELECT scan_id FROM decisions LIMIT 1") == sid0,
+                  "decisions carry the load's scan_id")
+            spin(); check(st.storeError == nil, "no store error: \(st.storeError ?? "")")
+            let um = UndoManager()
+            um.groupsByEvent = false
+            st.step = .groups
+            st.undo = um; um.beginUndoGrouping(); st.toggle("s1-b.jpg"); um.endUndoGrouping()
+            st.step = .flagged; rec.waitUntilIdle()
+            check(q("SELECT decision||'/'||how FROM decisions WHERE file='s1-b.jpg'") == "kept/hand", "go back, change, leave again: row replaced with hand")
+            check(q("SELECT how FROM decisions WHERE file='s1-weak.jpg'") == "keep_top", "untoggled members keep the button's how")
+            st.undo?.undo(); check(st.how["s1-b.jpg"] == "keep_top", "undo restores how")
+            check(st.removedOn["s1-b.jpg"] == "similar" && st.left.contains("s1-b.jpg"), "undo restores removedOn: \(st.removedOn)")
+            um.redo(); check(st.how["s1-b.jpg"] == "hand" && st.removedOn["s1-b.jpg"] == nil, "redo: \(st.how), \(st.removedOn)")
+            um.undo(); st.undo = nil
+            check(q("SELECT decision||'/'||how FROM decisions WHERE file='s1-b.jpg'") == "kept/hand", "undo and redo save nothing to the store")
+            st.toggle("blur.jpg")                   // Leave out, on the Flagged step
+            check(st.removedOn["blur.jpg"] == "flagged", "left out on Flagged records flagged: \(st.removedOn)")
+            let saved = (try? Data(contentsOf: StoryFiles.choices(dir))).flatMap { try? JSONDecoder().decode(Choices.self, from: $0) }
+            check(saved?.removedOn == st.removedOn && saved?.how == st.how && saved?.how?["blur.jpg"] == "hand",
+                  "choices.json has removedOn and how: \(String(describing: saved?.removedOn)), \(String(describing: saved?.how))")
+            check(q("SELECT count(*) FROM reviews") == "1", "review row on load")
+            touchReviewJSON(); load(st); rec.waitUntilIdle(); check(q("SELECT count(*) FROM reviews") == "2", "rescan: new scan_id")
+            check(st.removedOn["s1-weak.jpg"] == "similar", "left out on Similar records similar")
+            // Review Focus 4: forward, back, forward within ms
+            st.step = .groups; st.keepAll(set1); st.step = .flagged; st.step = .groups; st.keepOnlyTop(set1); st.step = .flagged; rec.waitUntilIdle()
+            check(q("SELECT how FROM decisions WHERE file='s1-b.jpg'") == "keep_top", "rapid re-leave: final state wins")
+            // a set's photo left out on the Flagged page reads back as flagged (an old file would say similar)
+            st.step = .groups; st.keepAll(set1); st.step = .flagged; st.toggle("s1-weak.jpg")
+            let again = AppState(); again.folder = dir; load(again)
+            check(again.removedOn["s1-weak.jpg"] == "flagged" && again.how["s1-weak.jpg"] == "hand" && again.how["s1-top.jpg"] == "keep_all",
+                  "removedOn and how read back from choices.json: \(again.removedOn), \(again.how)")
+            // Leaving part-way through Similar images saves its decided sets; elsewhere it saves nothing
+            again.recorder = rec; again.keepOnlyTop(set1); again.flushMidStep(); rec.waitUntilIdle()
+            check(q("SELECT decision||'/'||how FROM decisions WHERE file='s1-weak.jpg'") == "dropped/keep_top", "flushMidStep on Similar images saves")
+            again.step = .summary; again.keepAll(set1); again.flushMidStep(); rec.waitUntilIdle()
+            check(q("SELECT how FROM decisions WHERE file='s1-weak.jpg'") == "keep_top", "flushMidStep off Similar images saves nothing")
+
+            // how per photo (spec): a toggle that decides a set labels the rest untouched; a mid-step save skips untouched
+            // rows and never deletes; a full leave-forward replaces this scan's similar rows (an undecided set saves nothing)
+            let set2 = ["s2-a.jpg", "s2-b.jpg"]
+            let fresh = AppState()
+            fresh.autosave = false
+            fresh.folder = makeFolder("review2")
+            let storeC = root.appendingPathComponent("storeC/decisions.sqlite")
+            let recC = Recorder(storeURL: storeC) { _ in }
+            fresh.recorder = recC
+            load(fresh); recC.waitUntilIdle()
+            let dbC = try! DecisionStore(url: storeC)
+            func simRows() -> [[String]] { dbC.rows("SELECT file, decision, how FROM decisions WHERE step='similar' ORDER BY file") }
+            fresh.toggle("s1-weak.jpg"); fresh.flushMidStep(); recC.waitUntilIdle()
+            check(simRows() == [["s1-weak.jpg", "dropped", "hand"]], "mid-step flush of a toggle-decided set saves only the hand row: \(simRows())")
+            fresh.step = .flagged; recC.waitUntilIdle()
+            check(simRows() == [["s1-b.jpg", "kept", "untouched"], ["s1-top.jpg", "kept", "untouched"], ["s1-weak.jpg", "dropped", "hand"]],
+                  "a toggle decides its set: hand, the rest untouched: \(simRows())")
+            fresh.step = .groups; fresh.keepOnlyTop(set1); fresh.toggle("s1-b.jpg"); fresh.step = .flagged; recC.waitUntilIdle()
+            check(simRows() == [["s1-b.jpg", "kept", "hand"], ["s1-top.jpg", "kept", "keep_top"], ["s1-weak.jpg", "dropped", "keep_top"]],
+                  "Keep top score, then a toggle: hand, the rest keep_top: \(simRows())")
+            fresh.step = .groups; fresh.keepAll(set2); fresh.step = .flagged; recC.waitUntilIdle()
+            check(simRows().count == 5, "both sets saved: \(simRows())")
+            fresh.step = .groups; fresh.undecide(set1); fresh.flushMidStep(); recC.waitUntilIdle()
+            check(simRows().count == 5, "a mid-step save never deletes: \(simRows())")
+            fresh.step = .flagged; recC.waitUntilIdle()
+            check(simRows() == [["s2-a.jpg", "kept", "keep_all"], ["s2-b.jpg", "kept", "keep_all"]],
+                  "leave-forward after undecide: the set's rows gone, the other set's intact: \(simRows())")
+
+            // Review Focus spec 5: the main thread stays free with 1,000 decided photos
+            let bigDir = root.appendingPathComponent("big")
+            try! fm.createDirectory(at: StoryFiles.dir(bigDir), withIntermediateDirectories: true)
+            let names = (0..<1000).map { String(format: "p%04d.jpg", $0) }
+            for n in names { try! (Data("photo \(n)".utf8) + Data(count: 64 << 10)).write(to: bigDir.appendingPathComponent(n)) }
+            try! Data(count: 1000 * DecisionStore.embeddingBytes).write(to: StoryFiles.dir(bigDir).appendingPathComponent("embeddings.f32"))
+            try! names.enumerated().map { "{\"file\": \"\($1)\", \"type\": \"JPEG\", \"score\": 0.\(500 + $0), \"emb\": \($0)}" }
+                .joined(separator: "\n").write(to: StoryFiles.photos(bigDir), atomically: true, encoding: .utf8)
+            let bigSets = stride(from: 0, to: 1000, by: 4).map { Array(names[$0..<$0 + 4]) }
+            try! JSONSerialization.data(withJSONObject: ["median": 0.9, "flag_below": 0.1, "flagged": [String](), "groups": bigSets])
+                .write(to: StoryFiles.review(bigDir))
+            let big = AppState()
+            big.autosave = false
+            big.folder = bigDir
+            let bigStore = root.appendingPathComponent("storeBig/decisions.sqlite")
+            let bigRec = Recorder(storeURL: bigStore) { [weak big] in big?.storeError = $0 }
+            big.recorder = bigRec
+            load(big); bigRec.waitUntilIdle()
+            for g in bigSets { big.keepAll(g) }
+            let t = Date(); big.step = .flagged; let took = Date().timeIntervalSince(t)
+            check(took < 0.05, "leave-forward returns in under 50 ms with 1,000 photos (\(took) s)")
+            bigRec.waitUntilIdle()
+            check((try! DecisionStore(url: bigStore)).scalar("SELECT count(*) FROM decisions") == "1000", "all 1,000 saved")
+
+            // a store error shows the quiet line, and the review carries on
+            let blocker = root.appendingPathComponent("blockerB")
+            try! Data("a file".utf8).write(to: blocker)
+            let brokenState = AppState()
+            brokenState.autosave = true
+            brokenState.folder = dir
+            brokenState.recorder = Recorder(storeURL: blocker.appendingPathComponent("decisions.sqlite")) { [weak brokenState] in brokenState?.storeError = $0 }
+            load(brokenState)
+            let choicesBefore = try? Data(contentsOf: StoryFiles.choices(dir))
+            brokenState.keepOnlyTop(set1); brokenState.step = .flagged   // a real change (set 1 is Keep all here), so save() runs
+            brokenState.recorder?.waitUntilIdle(); spin()
+            check(brokenState.storeError?.hasPrefix("Couldn't save your decisions:") == true && brokenState.step == .flagged, "store error is quiet")
+            let choicesAfter = try? Data(contentsOf: StoryFiles.choices(dir))
+            let rewritten = choicesAfter.flatMap { try? JSONDecoder().decode(Choices.self, from: $0) }
+            check(brokenState.saveError == nil && choicesAfter != choicesBefore && rewritten?.groups[0].removed == ["s1-b.jpg", "s1-weak.jpg"],
+                  "choices.json still saves: rewritten \(choicesAfter != choicesBefore), set 1 removed \(rewritten?.groups[0].removed ?? []), \(brokenState.saveError ?? "")")
+            // the store opens at the next step: the review row lost at load is sent again, and the line clears
+            try! fm.removeItem(at: blocker)
+            brokenState.step = .groups; brokenState.step = .flagged
+            brokenState.recorder?.waitUntilIdle(); spin()
+            let healed = try! DecisionStore(url: blocker.appendingPathComponent("decisions.sqlite"))
+            check(healed.scalar("SELECT count(*) FROM reviews") == "1" && healed.scalar("SELECT count(*) FROM decisions") == "3"
+                  && brokenState.storeError == nil, "next step retries: review row re-sent, set saved, line cleared: \(brokenState.storeError ?? "")")
+
+            // old choices.json without removedOn
+            try! #"{"flagged": [{"file": "blur.jpg", "removed": true}, {"file": "s1-weak.jpg", "removed": true}], "groups": [{"files": ["s1-b.jpg", "s1-top.jpg", "s1-weak.jpg"], "removed": ["s1-weak.jpg"], "decided": true}, {"files": ["s2-a.jpg", "s2-b.jpg"], "removed": []}], "removed": ["blur.jpg", "s1-weak.jpg"]}"#
+                .write(to: StoryFiles.choices(dir), atomically: true, encoding: .utf8)
+            let oldState = AppState(); oldState.folder = dir; load(oldState)
+            check(oldState.removedOn == ["s1-weak.jpg": "similar", "blur.jpg": "flagged"], "old file: in a set gives similar, else flagged")
+            check(oldState.how.isEmpty, "old file: how stays empty: \(oldState.how)")
+        }
+
+        try? fm.removeItem(at: root)
+        print(bad == 0 ? "check-decisions ok" : "check-decisions: \(bad) failed")
+        exit(bad == 0 ? 0 : 1)
+    }
+}
+
+fileprivate extension Data {
+    var hexUpper: String { map { String(format: "%02X", $0) }.joined() }
 }

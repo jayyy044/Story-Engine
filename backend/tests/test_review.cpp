@@ -33,31 +33,39 @@ static void normalize(float* v) {
 int main() {
   // ---- flag_low ----------------------------------------------------------
   {  // empty list: nothing to flag, not an error
-    Flagged f = flag_low({});
+    Flagged f = flag_low({}, 0.9f);
     CHECK_EQ(f.median, 0.0f);
     CHECK_EQ(f.threshold, 0.0f);
     CHECK(f.flagged.empty());
   }
   {  // odd count: median is the middle score; flagged = positions, lowest score first
     std::vector<Scored> s = {{"A", 0.64f}, {"B", 0.20f}, {"C", 0.66f}, {"D", 0.30f}, {"E", 0.63f}};
-    Flagged f = flag_low(s);
+    Flagged f = flag_low(s, 0.9f);
     CHECK_NEAR(f.median, 0.63, 1e-6);
-    CHECK_NEAR(f.threshold, kFlagRatio * 0.63, 1e-6);
+    CHECK_NEAR(f.threshold, 0.9 * 0.63, 1e-6);
     CHECK(f.flagged == (std::vector<int>{1, 3}));  // B (0.20), then D (0.30)
     CHECK_EQ(s[1].file, std::string("B"));         // the input list is not reordered
   }
   {  // even count: median is the average of the two middle scores
-    Flagged f = flag_low({{"a", 0.2f}, {"b", 0.6f}, {"c", 0.7f}, {"d", 0.8f}});
+    Flagged f = flag_low({{"a", 0.2f}, {"b", 0.6f}, {"c", 0.7f}, {"d", 0.8f}}, 0.9f);
     CHECK_NEAR(f.median, 0.65, 1e-6);
     CHECK(f.flagged == (std::vector<int>{0}));
   }
   {  // all photos equally good: nothing flagged
-    Flagged f = flag_low({{"a", 0.6f}, {"b", 0.6f}, {"c", 0.6f}, {"d", 0.6f}});
+    Flagged f = flag_low({{"a", 0.6f}, {"b", 0.6f}, {"c", 0.6f}, {"d", 0.6f}}, 0.9f);
     CHECK(f.flagged.empty());
   }
   {  // a score exactly at the cutoff is not flagged (strict <)
-    Flagged f = flag_low({{"a", 1.0f}, {"b", 1.0f}, {"c", kFlagRatio * 1.0f}});
-    CHECK_EQ(f.threshold, kFlagRatio * 1.0f);
+    Flagged f = flag_low({{"a", 1.0f}, {"b", 1.0f}, {"c", 0.9f}}, 0.9f);
+    CHECK_EQ(f.threshold, 0.9f);
+    CHECK(f.flagged.empty());
+  }
+  {  // the ratio moves the cutoff: median 0.9, so 0.9 flags "a" (cutoff 0.81) and 0.8 flags nothing (cutoff 0.72)
+    std::vector<Scored> s = {{"a", 0.8f}, {"b", 0.9f}, {"c", 1.0f}};
+    CHECK(flag_low(s, 0.9f).flagged == (std::vector<int>{0}));
+    Flagged f = flag_low(s, 0.8f);
+    CHECK_NEAR(f.threshold, 0.72, 1e-6);
+    CHECK_EQ(f.ratio, 0.8f);                       // flag_low carries the ratio it used, for review.json
     CHECK(f.flagged.empty());
   }
 
@@ -112,26 +120,26 @@ int main() {
   // ---- store_review_data -------------------------------------------------
   {  // exact text: names (not positions), 4 decimals, no trailing commas, quotes escaped
     std::vector<Scored> s = {{"a.jpg", 0.7f}, {"say \"hi\".jpg", 0.3f}, {"c.jpg", 0.4f}, {"d.jpg", 0.7f}};
-    Flagged f{0.55f, 0.495f, {1, 2}};
+    Flagged f{0.55f, 0.495f, {1, 2}, 0.9f};
     std::vector<std::vector<int>> g = {{0, 3}, {1, 2}};
     fs::path p = dir / "review.json";
-    CHECK(store_review_data(p, s, f, g));
+    CHECK(store_review_data(p, s, f, g, "a\"b"));  // a quote in the scorer must be escaped too
     std::ifstream in(p);
     std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     CHECK_EQ(text, std::string(
-        R"({"median": 0.5500, "flag_below": 0.4950, "flagged": ["say \"hi\".jpg", "c.jpg"], )"
+        R"({"median": 0.5500, "flag_below": 0.4950, "flag_ratio": 0.9000, "scorer": "a\"b", "flagged": ["say \"hi\".jpg", "c.jpg"], )"
         R"("groups": [["a.jpg", "d.jpg"], ["say \"hi\".jpg", "c.jpg"]]})" "\n"));
   }
   {  // nothing flagged, no groups: still valid JSON with empty lists
-    CHECK(store_review_data(dir / "empty.json", {}, Flagged{0.0f, 0.0f, {}}, {}));
+    CHECK(store_review_data(dir / "empty.json", {}, Flagged{0.0f, 0.0f, {}, 0.9f}, {}, "test"));
     std::ifstream in(dir / "empty.json");
     std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    CHECK_EQ(text, std::string(R"({"median": 0.0000, "flag_below": 0.0000, "flagged": [], "groups": []})" "\n"));
+    CHECK_EQ(text, std::string(R"({"median": 0.0000, "flag_below": 0.0000, "flag_ratio": 0.9000, "scorer": "test", "flagged": [], "groups": []})" "\n"));
   }
   // A folder that doesn't exist: false, not a crash.
-  CHECK(!store_review_data(dir / "no" / "such" / "review.json", {}, Flagged{0.0f, 0.0f, {}}, {}));
+  CHECK(!store_review_data(dir / "no" / "such" / "review.json", {}, Flagged{0.0f, 0.0f, {}, 0.9f}, {}, "test"));
   // A position past the end of the list: false (list and embeddings disagree).
-  CHECK(!store_review_data(dir / "bad.json", {{"a.jpg", 0.5f}}, Flagged{0.5f, 0.45f, {}}, {{0, 5}}));
+  CHECK(!store_review_data(dir / "bad.json", {{"a.jpg", 0.5f}}, Flagged{0.5f, 0.45f, {}, 0.9f}, {{0, 5}}, "test"));
 
   fs::remove_all(dir);
   return 0;

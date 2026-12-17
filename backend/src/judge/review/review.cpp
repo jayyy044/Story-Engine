@@ -15,9 +15,9 @@
 #include <optional>
 
 
-Flagged flag_low(const std::vector<Scored>& scored){
+Flagged flag_low(const std::vector<Scored>& scored, float flag_ratio){
     std::vector<std::tuple<float,int>> img_scores;
-    if (scored.empty()) return {0.0f, 0.0f, {}};
+    if (scored.empty()) return {0.0f, 0.0f, {}, flag_ratio};
     size_t n = scored.size();
     for (std::size_t i = 0; i < n; i++){
         img_scores.push_back({scored[i].score, i});
@@ -32,10 +32,11 @@ Flagged flag_low(const std::vector<Scored>& scored){
     else {
         median = std::get<0>(img_scores[n / 2]);
     }
-    float cutoff = kFlagRatio * median;
+    float cutoff = flag_ratio * median;
     Flagged result;
     result.median = median;
     result.threshold = cutoff;
+    result.ratio = flag_ratio;
     for (std::size_t i = 0; i < n; i++){
         if (std::get<0>(img_scores[i]) >= cutoff){
             break;
@@ -145,7 +146,7 @@ std::optional<std::vector<std::vector<int>>> similar_imgs(const std::filesystem:
   return file;
 }
 
-bool store_review_data(const std::filesystem::path& file_path, const std::vector<Scored>& scored, const Flagged& flags, const std::vector<std::vector<int>>& groups){
+bool store_review_data(const std::filesystem::path& file_path, const std::vector<Scored>& scored, const Flagged& flags, const std::vector<std::vector<int>>& groups, const char* scorer){
     auto review_file = create_review_file(file_path);
     if (!review_file) return false;
     std::ofstream& out = *review_file;
@@ -158,10 +159,12 @@ bool store_review_data(const std::filesystem::path& file_path, const std::vector
         out << '"' << json_escape(scored[i].file) << '"';
     };
 
-    char median[16], cutoff[16];
+    char median[16], cutoff[16], ratio[16];
     std::snprintf(median, sizeof median, "%.4f", flags.median);
     std::snprintf(cutoff, sizeof cutoff, "%.4f", flags.threshold);
-    out << R"({"median": )" << median << R"(, "flag_below": )" << cutoff << R"(, "flagged": [)";
+    std::snprintf(ratio, sizeof ratio, "%.4f", flags.ratio);
+    out << R"({"median": )" << median << R"(, "flag_below": )" << cutoff
+        << R"(, "flag_ratio": )" << ratio << R"(, "scorer": ")" << json_escape(scorer) << R"(", "flagged": [)";
     for (std::size_t k = 0; k < flags.flagged.size(); ++k) {
         if (k > 0) out << ", ";  // JSON allows no comma after the last item
         write_name(flags.flagged[k]);

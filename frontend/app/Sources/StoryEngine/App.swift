@@ -50,6 +50,9 @@ enum Main {
         if args.contains("--check-stream") { Snapshot.checkStream() }
         if args.contains("--check-closecalls") { Snapshot.checkCloseCalls() }
         if args.contains("--check-choices") { MainActor.assumeIsolated { Snapshot.checkChoices() } }
+        if args.contains("--check-store") { Snapshot.checkStore() }
+        if args.contains("--check-decisions") { MainActor.assumeIsolated { Snapshot.checkDecisions() } }
+        if let i = args.firstIndex(of: "--store-crash-child"), args.count > i + 1 { Snapshot.storeCrashChild(URL(fileURLWithPath: args[i + 1])) }
         if args.contains("--check-loupe") { MainActor.assumeIsolated { Snapshot.checkLoupe() } }
         if args.contains("--check-rows") { MainActor.assumeIsolated { Snapshot.checkRows() } }
         if args.contains("--check-prep") { MainActor.assumeIsolated { Snapshot.checkPrep() } }

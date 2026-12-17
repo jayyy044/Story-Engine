@@ -19,9 +19,16 @@ if(STORY_LIB_SOURCES)
   target_link_libraries(story_lib PUBLIC "-framework ImageIO" "-framework CoreGraphics" "-framework CoreFoundation")
   # Apple's maths library: cblas_sgemm for all-pairs similarity (src/judge/review/review.cpp).
   target_link_libraries(story_lib PUBLIC "-framework Accelerate")
-  # ONNX Runtime runs the CLIP model (src/judge/clip.cpp). brew install onnxruntime
-  find_package(onnxruntime REQUIRED)
-  target_link_libraries(story_lib PUBLIC onnxruntime::onnxruntime)
+  # ONNX Runtime runs the CLIP model (src/judge/clip/clip.cpp). Official release build, ~2.3x faster
+  # than Homebrew's (it has the KleidiAI CPU kernels). Unpack onnxruntime-osx-arm64-1.32.0.tgz from
+  # github.com/microsoft/onnxruntime/releases into third_party/ (git-ignored). Not find_package: the
+  # release's own CMake config points at include/onnxruntime, which the tarball doesn't have.
+  set(ORT_DIR "${PROJECT_SOURCE_DIR}/third_party/onnxruntime-osx-arm64-1.32.0" CACHE PATH "Official ONNX Runtime release")
+  add_library(onnxruntime SHARED IMPORTED)
+  set_target_properties(onnxruntime PROPERTIES
+    IMPORTED_LOCATION "${ORT_DIR}/lib/libonnxruntime.1.32.0.dylib"
+    INTERFACE_INCLUDE_DIRECTORIES "${ORT_DIR}/include")
+  target_link_libraries(story_lib PUBLIC onnxruntime)
   # The model file: git-ignored, fetched by tools/get_model.sh.
   target_compile_definitions(story_lib PUBLIC STORY_CLIP_MODEL="${PROJECT_SOURCE_DIR}/models/clipiqa_img.onnx")
 else()

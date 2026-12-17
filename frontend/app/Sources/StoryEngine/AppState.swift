@@ -26,6 +26,7 @@ final class AppState {
         // back on the page never adds or drops a card), and not again on coming back from Summary or clicking its own tab: a
         // set's photo left out on this page stays here, where it can be put back (it vanished as "left out in its set": audit)
         didSet {
+            if oldValue == .groups && step.rawValue > oldValue.rawValue { saveSimilarNow() }   // leaving Similar images forward
             if step == .flagged, oldValue == .groups || !flaggedMade { flaggedShown = flaggedToReview(); flaggedMade = true }
             if step == .summary, oldValue != .summary { summaryShown = left.sorted() }
         }
@@ -61,6 +62,17 @@ final class AppState {
     var loupeScale: CGFloat = 1
     var loupePan: CGSize = .zero
     var saveError: String?
+    /// The decisions store's quiet line ("Couldn't save your decisions …"); the recorder's onError sets it, nil on success.
+    var storeError: String?
+    /// Saves decisions to the store off the main thread. Set by App at startup, or by checks; nil saves nothing.
+    var recorder: Recorder?
+    /// How each photo of a decided set was last decided (spec): "hand" if it was toggled after its set's last button, else
+    /// that button, "keep_all" or "keep_top", else "untouched" (its set decided by a toggle of another photo).
+    private(set) var how: [String: String] = [:]
+    /// The step each left-out photo was left out on: "similar" or "flagged".
+    private(set) var removedOn: [String: String] = [:]
+    /// This scan's row in the store, made at load; nil if review.json had no modification time (no store for this load).
+    private var reviewRow: ReviewRow?
     var autosave = true          // off for snapshots, which must not write into the folder
     weak var undo: UndoManager?
     private var runTask: Task<Void, Never>?
@@ -156,10 +168,13 @@ final class AppState {
         var r = try StoryFiles.loadReview(folder).flaggingCloseCalls(p.compactMapValues(\.score))
         var removed: Set<String> = []
         var decidedSets: Set<Set<String>> = []   // by members, so a set listed in another order is still the same set
+        var savedOn: [String: String] = [:], savedHow: [String: String] = [:]
         switch StoryFiles.loadChoices(folder) {
         case .some(.some(let c)):
             removed = Set(c.removed)
             decidedSets = Set(c.groups.filter(\.decided).map { Set($0.files) })
+            savedOn = c.removedOn ?? [:]
+            savedHow = c.how ?? [:]
         case .some(.none): if autosave { StoryFiles.setAsideUnreadableChoices(folder) }
         case .none: break
         }
@@ -168,14 +183,27 @@ final class AppState {
         let listed = Set(r.flagged + r.groups.joined())
         let kept = removed.subtracting(listed).filter { p[$0] != nil }
             .sorted { (p[$0]?.score ?? 0, $0) < (p[$1]?.score ?? 0, $1) }
-        if !kept.isEmpty { r = Review(median: r.median, flagBelow: r.flagBelow, flagged: r.flagged + kept, groups: r.groups) }
+        if !kept.isEmpty { r = Review(median: r.median, flagBelow: r.flagBelow, flagRatio: r.flagRatio, scorer: r.scorer, flagged: r.flagged + kept, groups: r.groups) }
         let l = removed.intersection(Set(r.flagged + r.groups.joined()))
+        // the scan's id is review.json's modification time: with none, this load skips the store (a made-up time would
+        // be a new scan every load)
+        let row = StoryFiles.modified(StoryFiles.review(folder)).map {
+            ReviewRow(scanID: scanID(folder: folder, reviewModified: $0), folder: folder.path, scorer: r.scorer,
+                      ratioUsed: r.flagRatio, startedTS: Int64(Date().timeIntervalSince1970))
+        }
         review = r
         photos = p
         left = l
         // a set a rescan changed starts undecided again, unless one of its photos is left out: that was a choice (an old
         // choices.json has no `decided`; audit)
         decided = Set(r.groups.filter { decidedSets.contains(Set($0)) || !l.isDisjoint(with: $0) })
+        // an old choices.json has no removedOn: a photo left out in a set was left out on Similar images, any other on
+        // Flagged (as the Flagged list reads them). No how: SimilarRows derives it. An undecided set's photos have none.
+        let inSets = Set(r.groups.joined()), undecidedMembers = Set(r.groups.filter { !decided.contains($0) }.joined())
+        removedOn = Dictionary(uniqueKeysWithValues: l.map { ($0, savedOn[$0] ?? (inSets.contains($0) ? "similar" : "flagged")) })
+        how = savedHow.filter { !undecidedMembers.contains($0.key) }
+        reviewRow = row
+        if let row { recorder?.startReview(row) }
         folded = decided
         flaggedMade = false
         step = .groups
@@ -219,7 +247,10 @@ final class AppState {
     func toggle(_ file: String) {
         change(left.contains(file) ? "Put Back" : "Leave Out") {
             if left.contains(file) { left.remove(file) } else { left.insert(file) }
-            for g in review?.groups ?? [] where g.contains(file) { decided.insert(g) }
+            for g in review?.groups ?? [] where g.contains(file) {
+                if decided.insert(g).inserted { for f in g { how[f] = "untouched" } }   // a set this decides: the rest untouched
+            }
+            how[file] = "hand"
         }
     }
 
@@ -256,7 +287,7 @@ final class AppState {
     func loupeGo(_ by: Int) { if let f = loupeNeighbour(by) { loupe = f } }
 
     /// The highest-scoring photo of a set.
-    func top(in group: [String]) -> String? { group.max { (score($0) ?? 0) < (score($1) ?? 0) } }
+    func top(in group: [String]) -> String? { SimilarRows.top(in: group, photos: photos) }
 
     /// A set's photos, top score first.
     func ordered(_ group: [String]) -> [String] {
@@ -269,6 +300,7 @@ final class AppState {
             for f in group where f != top { left.insert(f) }
             left.remove(top)
             decided.insert(group)
+            for f in group { how[f] = "keep_top" }
         }
     }
 
@@ -278,6 +310,7 @@ final class AppState {
         change("Clear Choice") {
             left.subtract(group)
             decided.remove(group)
+            for f in group { how[f] = nil }
         }
     }
 
@@ -285,13 +318,11 @@ final class AppState {
         change("Keep All") {   // on an undecided set it changes no photo, only the decision: saved and undoable all the same
             left.subtract(group)
             decided.insert(group)
+            for f in group { how[f] = "keep_all" }
         }
     }
 
-    func isOnlyTopKept(_ group: [String]) -> Bool {
-        guard let top = top(in: group) else { return false }
-        return !left.contains(top) && group.allSatisfy { $0 == top || left.contains($0) }
-    }
+    func isOnlyTopKept(_ group: [String]) -> Bool { SimilarRows.onlyTopKept(group, top: top(in: group), left: left) }
 
     /// Photos that got a score: the ones that can go in a Story.
     var scoredCount: Int { photos.values.filter { $0.score != nil }.count }
@@ -300,24 +331,46 @@ final class AppState {
         Choices(
             flagged: (review?.flagged ?? []).map { .init(file: $0, removed: left.contains($0)) },
             groups: (review?.groups ?? []).map { g in .init(files: g, removed: g.filter { left.contains($0) }, decided: decided.contains(g)) },
-            removed: left.sorted())
+            removed: left.sorted(), removedOn: removedOn, how: how)
     }
 
-    /// A choice: what's left out and which sets are decided, undone together.
+    /// Similar images' decided sets, built here and handed to the recorder, which hashes and saves them off the main thread
+    /// (the scan's row first, in case it was lost to a store that didn't open). Nothing without a review, a recorder or
+    /// the scan's row. A full save (leaving forward) replaces this scan's similar rows, so a set undecided since is gone;
+    /// a mid-step one only upserts the clicked photos (how isn't untouched).
+    func saveSimilarNow(midStep: Bool = false) {
+        guard let recorder, let folder, let review, let reviewRow else { return }
+        var rows = SimilarRows.build(review: review, photos: photos, left: left, decided: decided, how: how)
+        if midStep { rows.removeAll { $0.how == "untouched" } }
+        recorder.startReview(reviewRow)
+        recorder.saveSimilar(SimilarSave(folder: folder, scanID: reviewRow.scanID, scorer: review.scorer, ratio: review.flagRatio,
+                                         median: review.median, rows: rows, replace: !midStep))
+    }
+
+    /// Leaving part-way (quit, Other folder, Rescan, closing the window): Similar images' clicked photos save now. Phase 2
+    /// adds Flagged.
+    func flushMidStep() { if step == .groups { saveSimilarNow(midStep: true) } }
+
+    private typealias Choice = (Set<String>, Set<[String]>, [String: String], [String: String])   // left, decided, how, removedOn
+
+    /// A choice: what's left out, which sets are decided, how and on which step, undone together.
     private func change(_ name: String, _ body: () -> Void) {
-        let before = (left, decided)
+        let before: Choice = (left, decided, how, removedOn)
         body()
-        guard before != (left, decided) else { return }
+        let on = step == .groups ? "similar" : "flagged"
+        for f in left.subtracting(before.0) { removedOn[f] = on }
+        removedOn = removedOn.filter { left.contains($0.key) }
+        guard before != (left, decided, how, removedOn) else { return }
         registerUndo(restoring: before, name)
         save()
     }
 
-    private func registerUndo(restoring set: (Set<String>, Set<[String]>), _ name: String) {
+    private func registerUndo(restoring set: Choice, _ name: String) {
         guard let undo else { return }
-        let now = (left, decided)
+        let now: Choice = (left, decided, how, removedOn)
         undo.registerUndo(withTarget: self) { state in
             MainActor.assumeIsolated {
-                (state.left, state.decided) = set
+                (state.left, state.decided, state.how, state.removedOn) = set
                 state.registerUndo(restoring: now, name)   // makes Redo work
                 state.save()
             }

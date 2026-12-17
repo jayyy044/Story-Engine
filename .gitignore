@@ -8,3 +8,4 @@ models/
 .build/
 frontend/dist/
 docs/
+third_party/

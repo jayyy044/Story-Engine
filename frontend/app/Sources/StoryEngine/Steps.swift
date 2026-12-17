@@ -48,6 +48,9 @@ struct StepFooter<Primary: View>: View {
             if let err = state.saveError {
                 Text(err).font(Theme.small).foregroundStyle(Theme.paper).lineLimit(2)
             }
+            if let err = state.storeError {
+                Text(err).font(Theme.small).foregroundStyle(Theme.paper).lineLimit(2)
+            }
             Spacer()
             if let back { Button("Back", action: back).buttonStyle(QuietButton()) }
             primary()

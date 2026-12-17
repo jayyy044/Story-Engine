@@ -11,6 +11,8 @@ struct ClipOut {
   float score;               // blur score 0-1, lower = blurrier
   std::vector<float> embed;  // the 1024 numbers
 };
+constexpr int kSide = 768;
+constexpr const char* kScorer = "clipiqa+-rn50/768";
 
 class Clip {
 

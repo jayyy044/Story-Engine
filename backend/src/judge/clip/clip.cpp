@@ -27,7 +27,6 @@ std::optional<ClipOut> Clip::run(const Image& img){
     if (!ok()) { return std::nullopt; }
     if (img.w == 0 || img.h == 0) { return std::nullopt; }
     if (img.px.size() != (size_t(img.w) * img.h * 4)) {return std::nullopt;}
-    constexpr int kSide = 768;
     int w, h;                                        // empty boxes
     auto model_input = to_model_input(img, kSide, w, h);
     if(model_input.empty()){return std::nullopt;}
